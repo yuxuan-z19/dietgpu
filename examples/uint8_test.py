@@ -284,7 +284,7 @@ def test_uint8_float8_payload():
 
     They are not byte-identical to each other -- but neither are any two archives
     of the same multi-block input, on either path. That is a property of the
-    encoder, not of float8; see "API design" in README.md.
+    encoder, not of float8; see "Usage notes" in README.md.
 
     Two things to watch:
     * the archive decodes to a flat uint8 tensor, so restore the dtype with
@@ -321,7 +321,7 @@ def test_uint8_float8_payload():
         # Feeding the float8 tensor directly is the same problem as feeding its
         # uint8 view: same symbols, same per-block lengths, so the same archive
         # size and the same decoded bytes. Compare those rather than the archive
-        # bytes themselves, which vary run to run (README.md, "API design").
+        # bytes themselves, which vary run to run (README.md, "Usage notes").
         assert comp.numel() == comp_view.numel()
         assert torch.equal(decompress_one(comp), decompress_one(comp_view))
 
@@ -469,6 +469,367 @@ def test_uint8_large_tensor_roundtrip():
     print(f"  decompress {decomp_ms:.3f} ms ({n / 1e9 / (decomp_ms * 1e-3):.1f} GB/s)")
 
 
+def test_uint8_member_size_limit():
+    """Over-limit members must raise, not abort; the cap is per member.
+
+    A member is capped at ``max_uncompressed_size()`` (~1.56 GiB) by the int32
+    archive fields. Was a glog CHECK_LE (abort/SIGIOT, uncatchable from Python),
+    now a TORCH_CHECK. A batch whose *total* exceeds the cap is still fine.
+    """
+    dev = torch.device("cuda:0")
+    limit = dietgpu.max_uncompressed_size()
+    print(
+        f"\n[size limit] max_uncompressed_size() = {limit} B ({limit / 2**30:.4f} GiB)"
+    )
+
+    # The limit must be the exact accept/reject boundary (bound-only, no alloc).
+    assert dietgpu.max_any_compressed_size(limit) <= 2**31 - 1
+    for over in (limit + 1, 2 << 30):
+        try:
+            dietgpu.max_any_compressed_size(over)
+            raise AssertionError(f"{over} B should have been rejected")
+        except RuntimeError as e:
+            assert "int32" in str(e), str(e)
+    print("  limit is the exact boundary; limit+1 and 2 GiB raise RuntimeError")
+
+    # The float path is capped too, in words.
+    fp16 = torch.empty([0], dtype=torch.float16, device=dev)
+    try:
+        dietgpu.max_float_compressed_size(fp16, limit + 1)
+        raise AssertionError("over-limit float member should have been rejected")
+    except RuntimeError as e:
+        assert "int32" in str(e), str(e)
+    print("  float path over-limit raises too")
+
+    # A real over-sized tensor must raise without killing the process.
+    big = torch.empty([2 << 30], dtype=torch.uint8, device=dev)
+    try:
+        compress_one(big)
+        raise AssertionError("2 GiB member should have been rejected")
+    except RuntimeError as e:
+        print(f"  real 2 GiB tensor rejected: {str(e).splitlines()[0][:88]}")
+    del big
+    torch.cuda.empty_cache()
+
+    # Two members whose *total* exceeds the per-member cap must round-trip.
+    each = 800 * 1024 * 1024
+    assert 2 * each > limit, "test must exceed the per-member cap in total"
+    ts = [torch.randint(0, 65, [each], dtype=torch.uint8, device=dev) for _ in range(2)]
+    temp = torch.empty([int(2 * each * 1.3)], dtype=torch.uint8, device=dev)
+    comp, sizes, _ = dietgpu.compress_data(COMPRESS_AS_FLOAT, ts, True, temp)
+    del temp
+    torch.cuda.empty_cache()
+
+    archives = [comp[i].narrow(0, 0, sizes[i].item()).clone() for i in range(2)]
+    del comp
+    torch.cuda.empty_cache()
+
+    outs = [torch.empty([each], dtype=torch.uint8, device=dev) for _ in range(2)]
+    dtemp = torch.empty([64 * 1024 * 1024], dtype=torch.uint8, device=dev)
+    dietgpu.decompress_data(COMPRESS_AS_FLOAT, archives, outs, True, dtemp)
+    assert all(torch.equal(outs[i], ts[i]) for i in range(2))
+    print(
+        f"  2 x {each / 2**20:.0f} MiB = {2 * each / 2**30:.3f} GiB total "
+        f"(> per-member cap) round-trips byte-exactly"
+    )
+
+
+def test_uint8_mxfp_two_member():
+    """Block-scaled formats: pass payload + scale as two members, not concatenated.
+
+    MXFP8 / MXFP4 / NVFP4 arrive as a packed uint8 payload plus a separate uint8
+    scale tensor (PyTorch has no float4_e2m1fn_x2 / float8_e8m0fnu dtype). Each
+    batch member gets its own ANS table, so the near-pure-exponent scale stream
+    compresses far better with its own table than shared with the payload. This
+    checks the two-member layout round-trips exactly and beats concatenation.
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    temp = make_temp_mem(dev)
+    n = 1 << 22  # elements
+
+    def e4m3(x):
+        return (
+            (x * (448.0 / x.abs().max().item()))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+
+    # MXFP8: e4m3 payload + E8M0 scale per 32 elements (clustered exponent bytes)
+    mxfp8_payload = e4m3(torch.randn(n, device=dev))
+    mxfp8_scale = torch.randint(120, 135, [n // 32], dtype=torch.uint8, device=dev)
+
+    # NVFP4: packed FP4 payload (two 4-bit codes per byte, ~incompressible) +
+    # e4m3 scale per 16 elements
+    nvfp4_payload = torch.randint(0, 256, [n // 2], dtype=torch.uint8, device=dev)
+    nvfp4_scale = e4m3(1.0 + 0.1 * torch.randn(n // 16, device=dev))
+
+    for name, payload, scale in [
+        ("MXFP8", mxfp8_payload, mxfp8_scale),
+        ("NVFP4", nvfp4_payload, nvfp4_scale),
+    ]:
+        # two members: each gets its own ANS table
+        comp, sizes, _ = dietgpu.compress_data(False, [payload, scale], True, temp)
+        sc = sizes.cpu()
+        arch_p = comp[0].narrow(0, 0, int(sc[0])).clone()
+        arch_s = comp[1].narrow(0, 0, int(sc[1])).clone()
+        two_member = int(sc.sum())
+
+        out_p = torch.empty(payload.numel(), dtype=torch.uint8, device=dev)
+        out_s = torch.empty(scale.numel(), dtype=torch.uint8, device=dev)
+        dietgpu.decompress_data(False, [arch_p, arch_s], [out_p, out_s], True, temp)
+        assert torch.equal(out_p, payload) and torch.equal(out_s, scale)
+
+        # concatenated single tensor: one shared table for both distributions
+        joined = torch.cat([payload, scale])
+        _comp_j, sizes_j, _ = dietgpu.compress_data(False, [joined], True, temp)
+        concat = int(sizes_j[0].item())
+
+        gain = (concat - two_member) / concat * 100
+        print(
+            f"  {name}: two-member={two_member} B concat={concat} B "
+            f"gain={gain:.2f}% (scale {scale.numel()} B)"
+        )
+        assert two_member < concat, f"{name}: two-member should beat concatenation"
+
+
+def test_uint8_sparse_2to4():
+    """2:4 structured sparsity codec: lossless, smaller than the plain byte path.
+
+    Every aligned group of 4 bytes has exactly 2 non-zeros (Ampere+ sparse tensor
+    core layout). compress_data_sparse_2to4 splits it into a pattern-index stream
+    and a non-zero byte stream, compresses each with its own ANS table, and packs
+    them behind a self-describing header. Checks byte-exact round-trips over all
+    6 patterns, a ratio gain vs the plain byte path, and rejection of non-2:4.
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    temp = make_temp_mem(dev)
+    patterns = torch.tensor([3, 5, 6, 9, 10, 12], device=dev)  # 2-of-4 masks
+
+    def make_24(n):
+        x = torch.randn(n, device=dev)
+        x = (
+            (x * (448.0 / x.abs().max().item()))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        x = torch.where(x == 0, torch.ones_like(x), x)  # non-zero stays non-zero
+        g = x.reshape(-1, 4)
+        m = patterns[torch.randint(0, 6, (g.shape[0],), device=dev)]
+        keep = ((m.unsqueeze(1) >> torch.arange(4, device=dev)) & 1).bool()
+        return torch.where(keep, g, torch.zeros_like(g)).reshape(-1)
+
+    print("\n[2:4 sparse] lossless transform codec beats the plain byte path")
+    x = make_24(1 << 22)
+    arch = dietgpu.compress_data_sparse_2to4(x, checksum=True, temp_mem=temp)
+    out = dietgpu.decompress_data_sparse_2to4(arch, checksum=True, temp_mem=temp)
+    assert torch.equal(out, x), "2:4 round-trip not byte-exact"
+    plain = dietgpu.compress_data_simple(False, [x], True, TEMP_MEM_BYTES)[0]
+    gain = (plain.numel() - arch.numel()) / plain.numel() * 100
+    print(
+        f"  2:4={arch.numel()} B ({arch.numel() / x.numel():.4f}x) "
+        f"plain={plain.numel()} B ({plain.numel() / x.numel():.4f}x) gain={gain:.2f}%"
+    )
+    assert arch.numel() < plain.numel()
+    assert gain > 5.0
+
+    # all 6 patterns round-trip
+    for idx in range(6):
+        g = torch.randint(1, 256, (1024, 4), dtype=torch.uint8, device=dev)
+        m = patterns[idx].item()
+        keep = torch.tensor([(m >> b) & 1 for b in range(4)], device=dev).bool()
+        xx = torch.where(keep, g, torch.zeros_like(g)).reshape(-1)
+        a = dietgpu.compress_data_sparse_2to4(xx, True, temp)
+        assert torch.equal(dietgpu.decompress_data_sparse_2to4(a, True, temp), xx)
+    print("  all 6 patterns byte-exact")
+
+    # tiny group and rejection of non-conforming input
+    tiny = torch.tensor([5, 0, 9, 0], dtype=torch.uint8, device=dev)
+    a = dietgpu.compress_data_sparse_2to4(tiny, True, temp)
+    assert torch.equal(dietgpu.decompress_data_sparse_2to4(a, True, temp), tiny)
+    dense = torch.randint(1, 256, (1 << 16,), dtype=torch.uint8, device=dev)
+    for bad in (dense, torch.zeros(7, dtype=torch.uint8, device=dev)):
+        try:
+            dietgpu.compress_data_sparse_2to4(bad, True, temp)
+            raise AssertionError("non-2:4 / bad size should raise")
+        except ValueError:
+            pass
+    print("  tiny N=4 ok; non-2:4 and non-multiple-of-4 rejected")
+
+
+def test_uint8_zeroskip():
+    """Zero-block skipping: a sparsity-aware bitmap header for whole zero blocks.
+
+    compress_data_zeroskip records which fixed-size blocks are all-zero in a
+    bitmap and compresses only the non-zero blocks. Big win for block-structured
+    and very-high sparsity; neutral for moderate random sparsity (whose blocks
+    hold a few non-zeros). Checks byte-exact round-trips, the gain profile, and
+    edge cases (all-zero, dense, partial last block, tiny, empty rejection).
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    temp = make_temp_mem(dev)
+    n = 1 << 22
+
+    def e4m3(x):
+        x = torch.where(x == 0, torch.ones_like(x), x)
+        return (
+            (x * (448.0 / x.abs().max().item()))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+
+    def rt(t, **kw):
+        a = dietgpu.compress_data_zeroskip(t, True, temp, **kw)
+        o = dietgpu.decompress_data_zeroskip(a, True, temp)
+        assert torch.equal(o, t.reshape(-1).view(torch.uint8)), "zeroskip not exact"
+        return a.numel()
+
+    def plain(t):
+        return dietgpu.compress_data_simple(False, [t], True, TEMP_MEM_BYTES)[0].numel()
+
+    print("\n[zero-block] sparsity-aware bitmap beats plain on whole zero blocks")
+    base = e4m3(torch.randn(n, device=dev))
+
+    # block-structured: half of the 4096-byte blocks fully zero
+    g = base.reshape(-1, 4096).clone()
+    g[torch.rand(g.shape[0], device=dev) > 0.5] = 0
+    struct = g.reshape(-1)
+    zs, ps = rt(struct), plain(struct)
+    print(f"  structured 50% zero-blocks: gain={(ps - zs) / ps * 100:.2f}%")
+    assert zs < ps * 0.85
+
+    # very high random sparsity
+    hi = torch.where(torch.rand(n, device=dev) > 0.9999, base, torch.zeros_like(base))
+    zh, ph = rt(hi), plain(hi)
+    print(f"  random 99.99% zeros: gain={(ph - zh) / ph * 100:.2f}%")
+    assert zh < ph * 0.6
+
+    # moderate random sparsity: neutral (blocks are not all-zero)
+    mid = torch.where(torch.rand(n, device=dev) > 0.99, base, torch.zeros_like(base))
+    zm, pm = rt(mid), plain(mid)
+    print(f"  random 99% zeros: gain={(pm - zm) / pm * 100:+.2f}% (expected ~0)")
+    assert abs(zm - pm) / pm < 0.03
+
+    print("  edge cases byte-exact")
+    for t in [
+        torch.zeros(1 << 16, dtype=torch.uint8, device=dev),
+        torch.randint(0, 256, (1 << 16,), dtype=torch.uint8, device=dev),
+        torch.randint(0, 256, (4096 * 3 + 100,), dtype=torch.uint8, device=dev),
+        torch.tensor([0, 0, 0, 7], dtype=torch.uint8, device=dev),
+        torch.tensor([5], dtype=torch.uint8, device=dev),
+    ]:
+        rt(t)
+    for zbs in (256, 1024, 16384):
+        rt(hi, zero_block_size=zbs)
+    try:
+        dietgpu.compress_data_zeroskip(
+            torch.zeros(0, dtype=torch.uint8, device=dev), True, temp
+        )
+        raise AssertionError("empty should raise")
+    except ValueError:
+        pass
+    print("  zero_block_size variants ok; empty rejected")
+
+
+def test_uint8_block_size():
+    """Opt-in block_size: round-trips, self-describing decode, tuning interface.
+
+    The byte path accepts block_size in {4096, 8192, 32768} (default 4096). A
+    larger block amortizes the per-block header -- best ratio on sparse data --
+    at the cost of decode latency. The archive records its block size, so decode
+    needs no block_size argument and a batch may mix sizes. measure_block_size()
+    reports ratio/latency per size so the caller can pick one; nothing changes by
+    default.
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    temp = make_temp_mem(dev)
+
+    def sparse(n, zero_frac):
+        x = torch.randn(n, device=dev) * (torch.rand(n, device=dev) > zero_frac)
+        return (
+            (x * (448.0 / x.abs().max().item()))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+
+    def roundtrip(t, bs):
+        comp, sizes, _ = dietgpu.compress_data(False, [t], True, temp, block_size=bs)
+        arch = comp[0].narrow(0, 0, int(sizes[0].item())).clone()
+        out = torch.empty(t.numel(), dtype=torch.uint8, device=dev)
+        # decode WITHOUT block_size: the archive must be self-describing
+        dietgpu.decompress_data(False, [arch], [out], True, temp)
+        assert torch.equal(out, t), f"block_size={bs} not byte-exact"
+        return arch.numel()
+
+    print("\n[block size] opt-in block sizes round-trip and self-describe")
+    sp = sparse(1 << 22, 0.99)
+    sizes = {bs: roundtrip(sp, bs) for bs in (4096, 8192, 32768)}
+    for bs, n in sizes.items():
+        print(f"  sp99 block_size={bs}: {n} B ({n / sp.numel():.4f}x)")
+    assert sizes[32768] < sizes[8192] < sizes[4096]
+    roundtrip(sparse(1 << 22, 0.0), 8192)  # dense at a non-default size too
+
+    # A batch whose members were compressed at different block sizes decodes in
+    # one call (decode picks the fast path per block from the archive).
+    a, b = sparse(1 << 20, 0.0), sparse(1 << 20, 0.99)
+    ca, sa, _ = dietgpu.compress_data(False, [a], True, temp, block_size=4096)
+    cb, sb, _ = dietgpu.compress_data(False, [b], True, temp, block_size=32768)
+    aa = ca[0].narrow(0, 0, int(sa[0].item())).clone()
+    ab = cb[0].narrow(0, 0, int(sb[0].item())).clone()
+    oa = torch.empty(a.numel(), dtype=torch.uint8, device=dev)
+    ob = torch.empty(b.numel(), dtype=torch.uint8, device=dev)
+    dietgpu.decompress_data(False, [aa, ab], [oa, ob], True, temp)
+    assert torch.equal(oa, a) and torch.equal(ob, b)
+    print("  mixed 4096+32768 batch decodes together")
+
+    # Capacity bounds move with the block size.
+    assert dietgpu.max_uncompressed_size(32768) > dietgpu.max_uncompressed_size(4096)
+    n = 1 << 24
+    assert dietgpu.max_any_compressed_size(n, 32768) < dietgpu.max_any_compressed_size(
+        n, 4096
+    )
+
+    # An unsupported block size is a catchable error, not an abort.
+    for bad in (1024, 5000, 65536):
+        try:
+            dietgpu.compress_data(False, [a], True, temp, block_size=bad)
+            raise AssertionError(f"block_size={bad} should raise")
+        except RuntimeError as e:
+            assert "block" in str(e)
+    print("  invalid block sizes raise RuntimeError")
+
+    # The float codec is fixed at 4096 and rejects anything else.
+    f = torch.randn(1000, dtype=torch.float16, device=dev)
+    try:
+        dietgpu.compress_data(True, [f], True, temp, block_size=8192)
+        raise AssertionError("float + block_size=8192 should raise")
+    except RuntimeError as e:
+        assert "byte path" in str(e)
+    print("  float path rejects non-default block_size")
+
+    # Tuning interface: measurements cover every candidate. With a generous
+    # latency tolerance the best-ratio size wins (32768 for sparse data, whose
+    # ratio falls monotonically with block size); with a strict tolerance a small
+    # input never picks 32768, whose decode grid is starved of warps there.
+    small = sparse(1 << 18, 0.99)
+    r = dietgpu.measure_block_size(
+        [small], checksum=True, temp_mem=temp, iters=5, max_decode_slowdown=100.0
+    )
+    assert set(r["measurements"]) == {4096, 8192, 32768}
+    assert r["recommended"] == 32768
+    r2 = dietgpu.measure_block_size(
+        [small], checksum=True, temp_mem=temp, iters=5, max_decode_slowdown=1.0
+    )
+    assert r2["recommended"] != 32768
+    print(
+        f"  measure_block_size: unconstrained={r['recommended']}, "
+        f"strict={r2['recommended']}"
+    )
+
+
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("DietGPU requires a CUDA device")
@@ -487,6 +848,11 @@ def main():
         test_uint8_split_size_api,
         test_uint8_edge_cases,
         test_uint8_large_tensor_roundtrip,
+        test_uint8_member_size_limit,
+        test_uint8_mxfp_two_member,
+        test_uint8_sparse_2to4,
+        test_uint8_zeroskip,
+        test_uint8_block_size,
     ]:
         test()
 

@@ -9,6 +9,7 @@
 
 #include <cuda.h>
 
+#include "dietgpu/ans/GpuANSUtils.cuh"
 #include "dietgpu/utils/StackDeviceMemory.h"
 
 namespace dietgpu {
@@ -24,15 +25,34 @@ constexpr int kANSDefaultProbBits = 10;
 
 uint32_t getMaxCompressedSize(uint32_t uncompressedBytes);
 
+// Block-size-aware variants. The archive overhead is per block, so a larger
+// block size lowers the bound for the same input. The no-argument forms above
+// use kDefaultBlockSize.
+uint32_t getMaxCompressedSize(uint32_t uncompressedBytes, uint32_t blockSize);
+
+// Largest uncompressed bytes per batch member; above it the archive no longer
+// fits the int32 size fields and getMaxCompressedSize throws. Split larger
+// inputs into several members (each gets its own ANS table).
+uint32_t getMaxUncompressedSize();
+
+// Block-size-aware variant: a larger block raises the per-member cap (fewer
+// blocks, less per-block overhead against the int32 ceiling).
+uint32_t getMaxUncompressedSize(uint32_t blockSize);
+
 struct ANSCodecConfig {
     inline ANSCodecConfig()
         : probBits(kANSDefaultProbBits),
           useChecksum(false),
-          useSingleKernel(false) {}
+          useSingleKernel(false),
+          blockSize(kDefaultBlockSize) {}
 
     explicit inline ANSCodecConfig(int pb, bool checksum = false,
-                                   bool singleKernel = false)
-        : probBits(pb), useChecksum(checksum), useSingleKernel(singleKernel) {}
+                                   bool singleKernel = false,
+                                   uint32_t blockSize = kDefaultBlockSize)
+        : probBits(pb),
+          useChecksum(checksum),
+          useSingleKernel(singleKernel),
+          blockSize(blockSize) {}
 
     // What the ANS probability accuracy is; all symbols have quantized
     // probabilities of 1/2^probBits (at 10, every symbol probability is one of
@@ -78,6 +98,23 @@ struct ANSCodecConfig {
     // members than the device can keep resident -- fall back to the default
     // path and warn once, rather than failing.
     bool useSingleKernel;
+
+    // Bytes per compression block on the raw byte path. One of
+    // kSupportedBlockSizes {4096, 8192, 32768}; defaults to kDefaultBlockSize
+    // (4096). Opt-in: a larger block amortizes the per-block header and
+    // improves the ratio most on sparse data, at the cost of decode latency
+    // (and, on small inputs, decode parallelism). Measured on an RTX 4090, 256
+    // MiB e4m3: 32768 cuts the archive ~13% at 99.9% zeros vs ~3% on dense
+    // data, while decode is ~16% slower on sparse vs ~25% on dense; at 1 MiB
+    // even sparse decode is ~150% slower, so keep 4096 for small or
+    // latency-bound members. Use dietgpu.measure_block_size() to pick a size
+    // for representative data.
+    //
+    // The float codec (compress_as_float=True) always uses 4096; a non-default
+    // value there is rejected. The size is recorded in the archive header and
+    // decode selects the matching fast path per block, so archives of any
+    // supported size decode without telling the decoder the size up front.
+    uint32_t blockSize;
 };
 
 enum class ANSDecodeError : uint32_t {

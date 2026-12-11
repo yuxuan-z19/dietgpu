@@ -34,8 +34,38 @@ struct __align__(4) ANSDecodedTx4 {
 constexpr uint32_t kNumSymbols = 1 << (sizeof(ANSDecodedT) * 8);
 static_assert(kNumSymbols > 1, "");
 
-// Default block size for compression (in bytes)
+// Default block size for compression (in bytes).
+//
+// Each block costs 136 B of header (128 B of per-lane rANS state + 8 B of
+// lengths) = 3.32% of raw input at 4096, which is essentially the whole gap to
+// the Shannon bound -- the rANS payload itself is within 0.3% of entropy.
+// Raising this amortizes the header but lengthens each lane's serial rANS
+// chain: a monotonic ratio/latency trade with no sweet spot, so 4096 stays the
+// default; larger sizes are opt-in via kSupportedBlockSizes below (README
+// "How it works"). The ceiling is the uint16 packing in blockWords, asserted
+// in GpuANSEncode.cuh.
 constexpr uint32_t kDefaultBlockSize = 4096;
+
+// Block sizes this build instantiates for the byte path. A larger block
+// amortizes the 136 B per-block header (better ratio, most visible on sparse
+// data) but lengthens each lane's serial rANS chain and, on small inputs,
+// starves the decode grid of warps -- so 4096 stays the default and the rest
+// are opt-in via ANSCodecConfig::blockSize. The decode kernel selects the
+// matching full-block fast path at runtime from each block's recorded
+// uncompressedWords, so archives of any supported size (and old 4096-only
+// archives) decode without a host-side dispatch. 32768 is the largest safe
+// power of two: blockWords packs blockSize into a uint16 (see
+// GpuANSEncode.cuh).
+constexpr uint32_t kSupportedBlockSizes[] = {4096, 8192, 32768};
+
+inline bool isValidBlockSize(uint32_t bs) {
+    for (auto s : kSupportedBlockSizes) {
+        if (s == bs) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // limit state to 2^31 - 1, so as to prevent addition overflow in the integer
 // division via mul and shift by constants
@@ -125,6 +155,18 @@ struct __align__(32) ANSCoalescedHeader {
     }
 
     __host__ __device__ uint32_t getProbBits() const { return options & 0xf; }
+
+    // Block size (bytes) this archive was encoded with, recorded in unused0.
+    // Archives written before this field existed have unused0 == 0 (the header
+    // is value-initialized), which reads back as the default 4096 -- so old
+    // archives stay decodable. Decode does not rely on this field: it picks the
+    // full-block fast path from each block's uncompressedWords; this is for
+    // metadata and capacity planning.
+    __host__ __device__ uint32_t getBlockSize() const {
+        return unused0 == 0 ? kDefaultBlockSize : unused0;
+    }
+
+    __host__ __device__ void setBlockSize(uint32_t bs) { unused0 = bs; }
 
     __host__ __device__ void setProbBits(uint32_t bits) {
         assert(bits <= 0xf);

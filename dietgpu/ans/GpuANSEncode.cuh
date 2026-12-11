@@ -43,6 +43,17 @@ inline uint32_t getMaxBlockSizeCoalesced(uint32_t uncompressedBlockBytes) {
     return getRawCompBlockMaxSize(uncompressedBlockBytes);
 }
 
+// blockWords packs `(blockSize << 16) | outWords`, so both halves are uint16.
+// At 65536 the shift truncates blockSize to 0 and silently corrupts the
+// archive.
+static_assert(kDefaultBlockSize <= 0xffffU,
+              "kDefaultBlockSize must fit the uint16 uncompressedWords field "
+              "of blockWords");
+static_assert(getRawCompBlockMaxSize(kDefaultBlockSize) / sizeof(ANSEncodedT) <=
+                  0xffffU,
+              "the worst-case encoded block must fit the uint16 "
+              "compressedWords field of blockWords");
+
 // Returns number of values written to the compressed output
 // Assumes all lanes in the warp are presented valid input symbols
 template <int ProbBits>
@@ -374,7 +385,7 @@ __device__ void ansEncodeWriteArchive(
     uint32_t numBlocks, uint32_t uncompressedWords,
     uint32_t totalCompressedWords, const uint4* __restrict__ smemLookup,
     uint32_t probBits, bool useChecksum, uint32_t checksum,
-    uint32_t* __restrict__ compressedBytesOut) {
+    uint32_t* __restrict__ compressedBytesOut, uint32_t blockSize) {
     if (tid == 0) {
         // Value-initialized so the header's reserved words are zero rather than
         // whatever this stack held; archives are meant to be persistable.
@@ -385,6 +396,7 @@ __device__ void ansEncodeWriteArchive(
         header.setTotalCompressedWords(totalCompressedWords);
         header.setProbBits(probBits);
         header.setUseChecksum(useChecksum);
+        header.setBlockSize(blockSize);
 
         if (useChecksum) {
             header.setChecksum(checksum);
@@ -518,7 +530,7 @@ __global__ void ansEncodeBatchFused(
             tid, headerOut, numBlocks, uncompressedWords,
             counters[batch].tailWords, smemLookup, probBits, useChecksum,
             useChecksum ? checksum[batch] : 0,
-            compressedBytes ? compressedBytes + batch : nullptr);
+            compressedBytes ? compressedBytes + batch : nullptr, BlockSize);
     }
 }
 
@@ -711,7 +723,7 @@ __launch_bounds__(Threads, kCoopMinBlocksPerSM) void ansEncodeBatchCooperative(
             tid, headerOut, numBlocks, uncompressedWords,
             counters[batch].tailWords, smemLookup, probBits, useChecksum,
             useChecksum ? checksum[batch] : 0,
-            compressedBytes ? compressedBytes + batch : nullptr);
+            compressedBytes ? compressedBytes + batch : nullptr, BlockSize);
     }
 }
 
@@ -720,15 +732,14 @@ __launch_bounds__(Threads, kCoopMinBlocksPerSM) void ansEncodeBatchCooperative(
 // the float words during encoding instead of being staged in a temporary
 // buffer.
 template <typename InProvider, typename OutProvider,
-          typename Symbols = ANSSymbolBytes>
+          typename Symbols = ANSSymbolBytes, int BlockSize = kDefaultBlockSize>
 void ansEncodeBatchDevice(StackDeviceMemory& res, const ANSCodecConfig& config,
                           uint32_t numInBatch, InProvider inProvider,
                           const uint32_t* histogram_dev, uint32_t maxSize,
                           OutProvider outProvider, uint32_t* outSize_dev,
                           cudaStream_t stream) {
     auto maxUncompressedWords = maxSize / sizeof(ANSDecodedT);
-    uint32_t maxNumCompressedBlocks =
-        divUp(maxUncompressedWords, kDefaultBlockSize);
+    uint32_t maxNumCompressedBlocks = divUp(maxUncompressedWords, BlockSize);
 
     // Only kANSDefaultProbBits is instantiated. Every extra precision
     // multiplies each kernel here by the number of provider combinations, and
@@ -744,7 +755,12 @@ void ansEncodeBatchDevice(StackDeviceMemory& res, const ANSCodecConfig& config,
     // cannot be co-resident, and having more batch members than that is
     // perfectly legitimate for the multi-launch path below. A caller-supplied
     // histogram also rules it out, since phase 1 computes its own.
-    if constexpr (std::is_same<Symbols, ANSSymbolBytes>::value) {
+    //
+    // Only instantiated at the default block size: the cooperative kernel is
+    // not multiplied across kSupportedBlockSizes, so a non-default blockSize
+    // takes the multi-launch path even when useSingleKernel is set.
+    if constexpr (std::is_same<Symbols, ANSSymbolBytes>::value &&
+                  BlockSize == kDefaultBlockSize) {
         if (config.useSingleKernel && !histogram_dev && numInBatch > 0) {
             // histogramSingle asserts Threads == kNumSymbols
             constexpr int kThreads = kNumSymbols;
@@ -887,7 +903,7 @@ void ansEncodeBatchDevice(StackDeviceMemory& res, const ANSCodecConfig& config,
     // warp state that used to be staged here for a later pass to relocate --
     // the encoding warp writes that straight into the header now -- along with
     // the two numBlocks sized arrays of per-block lengths and their prefix sum.
-    uint32_t stagingBlockStride = getMaxBlockSizeCoalesced(kDefaultBlockSize);
+    uint32_t stagingBlockStride = getMaxBlockSizeCoalesced(BlockSize);
 
     auto staging_dev =
         res.alloc<uint8_t>(stream, (size_t)numInBatch * maxNumCompressedBlocks *
@@ -912,7 +928,7 @@ void ansEncodeBatchDevice(StackDeviceMemory& res, const ANSCodecConfig& config,
             numInBatch);
 
         ansEncodeBatchFused<InProvider, OutProvider, Symbols, kThreads,
-                            kANSDefaultProbBits, kDefaultBlockSize>
+                            kANSDefaultProbBits, BlockSize>
             <<<grid, kThreads, 0, stream>>>(
                 inProvider, outProvider, maxNumCompressedBlocks,
                 stagingBlockStride, staging_dev.data(), counters_dev.data(),
@@ -921,6 +937,42 @@ void ansEncodeBatchDevice(StackDeviceMemory& res, const ANSCodecConfig& config,
     }
 
     CUDA_TEST_ERROR();
+}
+
+// Runtime dispatch over the instantiated block sizes. The byte-path entry
+// points call this so config.blockSize selects the compile-time BlockSize the
+// kernels are templated on; the float path calls ansEncodeBatchDevice directly
+// at the default size. Each case instantiates the fused encode kernel (and its
+// provider combination) at that block size -- the cooperative kernel is only
+// instantiated at 4096, guarded inside ansEncodeBatchDevice.
+template <typename InProvider, typename OutProvider,
+          typename Symbols = ANSSymbolBytes>
+void ansEncodeBatchDeviceDispatch(StackDeviceMemory& res,
+                                  const ANSCodecConfig& config,
+                                  uint32_t numInBatch, InProvider inProvider,
+                                  const uint32_t* histogram_dev,
+                                  uint32_t maxSize, OutProvider outProvider,
+                                  uint32_t* outSize_dev, cudaStream_t stream) {
+    CHECK(isValidBlockSize(config.blockSize))
+        << "unsupported ANSCodecConfig::blockSize " << config.blockSize
+        << "; supported sizes are 4096, 8192, 32768";
+
+#define RUN_BLOCK_SIZE(BS)                                               \
+    case BS:                                                             \
+        ansEncodeBatchDevice<InProvider, OutProvider, Symbols, BS>(      \
+            res, config, numInBatch, inProvider, histogram_dev, maxSize, \
+            outProvider, outSize_dev, stream);                           \
+        break;
+
+    switch (config.blockSize) {
+        RUN_BLOCK_SIZE(4096)
+        RUN_BLOCK_SIZE(8192)
+        RUN_BLOCK_SIZE(32768)
+        default:
+            break;  // unreachable: isValidBlockSize checked above
+    }
+
+#undef RUN_BLOCK_SIZE
 }
 
 }  // namespace dietgpu

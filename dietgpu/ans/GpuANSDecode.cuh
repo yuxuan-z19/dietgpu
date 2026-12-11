@@ -241,8 +241,7 @@ struct ANSDecodeWarpFullBlock {
     }
 };
 
-template <typename InProvider, typename OutProvider, int Threads, int ProbBits,
-          int BlockSize>
+template <typename InProvider, typename OutProvider, int Threads, int ProbBits>
 __global__ __launch_bounds__(Threads) void ansDecodeKernel(
     InProvider inProvider, OutProvider outProvider,
     uint8_t* __restrict__ outSuccess, uint32_t* __restrict__ outSize) {
@@ -407,6 +406,10 @@ __global__ __launch_bounds__(Threads) void ansDecodeKernel(
     __syncthreads();
 
     auto writer = outProvider.getWriter(batch);
+    // Place output blocks at the stride this archive was encoded with (read
+    // from the header), so 8192/32768-block archives land correctly. Old
+    // archives report the default 4096.
+    writer.setBlockSize(header.getBlockSize());
 
     for (int block = globalWarpId; block < numBlocks; block += warpsPerGrid) {
         // Load state
@@ -425,8 +428,19 @@ __global__ __launch_bounds__(Threads) void ansDecodeKernel(
         writer.setBlock(block);
 
         using Writer = typename OutProvider::Writer;
-        if (uncompressedWords == BlockSize) {
-            ANSDecodeWarpFullBlock<Writer, ProbBits, BlockSize>::decode(
+        // Select the full-block fast path matching this block's recorded size.
+        // The archive is self-describing per block (blockWords.x >> 16), so a
+        // batch may mix block sizes -- and old 4096-only archives decode
+        // unchanged -- with no host-side dispatch or D2H sync. Any other size
+        // takes the runtime-sized partial path.
+        if (uncompressedWords == 4096) {
+            ANSDecodeWarpFullBlock<Writer, ProbBits, 4096>::decode(
+                laneId, state, compressedWords, blockDataIn, writer, lookup);
+        } else if (uncompressedWords == 8192) {
+            ANSDecodeWarpFullBlock<Writer, ProbBits, 8192>::decode(
+                laneId, state, compressedWords, blockDataIn, writer, lookup);
+        } else if (uncompressedWords == 32768) {
+            ANSDecodeWarpFullBlock<Writer, ProbBits, 32768>::decode(
                 laneId, state, compressedWords, blockDataIn, writer, lookup);
         } else {
             ansDecodeWarpBlock<Writer, ProbBits>(
@@ -460,16 +474,16 @@ ANSDecodeStatus ansDecodeBatch(
         // can sustain, to help cover up tail effects and unequal provisioning
         // across the batch
         constexpr int kThreads = 256;
-        uint32_t maxGrid = getMaxResidentBlocks(
-            ansDecodeKernel<InProvider, OutProvider, kThreads,
-                            kANSDefaultProbBits, kDefaultBlockSize>,
-            kThreads);
+        uint32_t maxGrid =
+            getMaxResidentBlocks(ansDecodeKernel<InProvider, OutProvider,
+                                                 kThreads, kANSDefaultProbBits>,
+                                 kThreads);
         uint32_t perBatchGrid = divUp(maxGrid, numInBatch) * 4;
         auto grid = dim3(perBatchGrid, numInBatch);
 
-        ansDecodeKernel<InProvider, OutProvider, kThreads, kANSDefaultProbBits,
-                        kDefaultBlockSize><<<grid, kThreads, 0, stream>>>(
-            inProvider, outProvider, outSuccess_dev, outSize_dev);
+        ansDecodeKernel<InProvider, OutProvider, kThreads, kANSDefaultProbBits>
+            <<<grid, kThreads, 0, stream>>>(inProvider, outProvider,
+                                            outSuccess_dev, outSize_dev);
     }
 
     ANSDecodeStatus status;

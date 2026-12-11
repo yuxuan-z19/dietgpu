@@ -64,7 +64,7 @@ std::tuple<int64_t, int64_t> getTotalAndMaxSize(
 
     for (auto& t : tIns) {
         auto curSize = t.numel();
-        // FIXME: due to int indexing, it's really total size
+        // Necessary but not sufficient: the int32 archive fields bind tighter.
         TORCH_CHECK(curSize * t.element_size() <=
                     std::numeric_limits<uint32_t>::max());
 
@@ -75,6 +75,52 @@ std::tuple<int64_t, int64_t> getTotalAndMaxSize(
     TORCH_CHECK(maxSize <= std::numeric_limits<uint32_t>::max());
 
     return std::make_tuple(totalSize, maxSize);
+}
+
+// Catchable validation of the opt-in block size (the core's dispatch CHECK is
+// a backstop that would abort; Python callers get this TORCH_CHECK instead).
+void validateBlockSize(int64_t blockSize) {
+    TORCH_CHECK(isValidBlockSize(uint32_t(blockSize)),
+                "dietgpu: unsupported block_size ", blockSize,
+                "; supported sizes are 4096, 8192, 32768. Use "
+                "dietgpu.measure_block_size() to pick one for your data.");
+}
+
+// The archive's size fields are int32. Checked here rather than left to the
+// core's old CHECK_LE (glog -> abort, uncatchable from Python).
+void checkByteMemberSize(int64_t bytes,
+                         uint32_t blockSize = kDefaultBlockSize) {
+    auto limit = int64_t(getMaxUncompressedSize(blockSize));
+
+    TORCH_CHECK(bytes <= limit, "dietgpu: a single batch member of ", bytes,
+                " bytes exceeds the ", limit,
+                " byte limit set by the archive's int32 size fields at block "
+                "size ",
+                blockSize, ". Split it ",
+                "into smaller members and pass them as a list to ",
+                "compress_data; each member gets its own ANS table, so ",
+                "sharding by layer/tensor costs nothing in compression ratio.");
+}
+
+// Float archives add raw mantissa bytes on top, so the limit is tighter.
+void checkFloatMemberSize(FloatType ft, int64_t words) {
+    auto ansLimit = int64_t(getMaxUncompressedSize());
+
+    // ANS portion is one byte per word; check it before bounding the whole.
+    TORCH_CHECK(words <= ansLimit, "dietgpu: a single float batch member of ",
+                words, " words exceeds the ", ansLimit,
+                " word limit set by the archive's int32 size fields. Split it ",
+                "into smaller members and pass them as a list to ",
+                "compress_data.");
+
+    auto bound = int64_t(getMaxFloatCompressedSize(ft, uint32_t(words)));
+
+    TORCH_CHECK(bound <= std::numeric_limits<int32_t>::max(),
+                "dietgpu: a single float batch member of ", words,
+                " words would need a ", bound,
+                " byte archive, which does not fit the archive's int32 size ",
+                "fields. Split it into smaller members and pass them as a ",
+                "list to compress_data.");
 }
 
 // Convert a compressed matrix into a list of tensors that are views into the
@@ -209,28 +255,47 @@ constexpr int kDefaultPrecision = 10;
 std::tuple<int64_t, int64_t> max_float_compressed_output_size(
     const std::vector<torch::Tensor>& ts) {
     auto sizes = getTotalAndMaxSize(ts);
+    auto ft = getFloatTypeFromTensor(ts[0]);
 
-    auto maxCompSize = getMaxFloatCompressedSize(getFloatTypeFromTensor(ts[0]),
-                                                 std::get<1>(sizes));
+    checkFloatMemberSize(ft, std::get<1>(sizes));
+
+    auto maxCompSize = getMaxFloatCompressedSize(ft, std::get<1>(sizes));
 
     return std::make_tuple(ts.size(), maxCompSize);
 }
 
 // FIXME: can we pass a dtype somehow instead?
 int64_t max_float_compressed_size(const torch::Tensor& dtype, int64_t size) {
-    return getMaxFloatCompressedSize(getFloatTypeFromTensor(dtype), size);
+    auto ft = getFloatTypeFromTensor(dtype);
+    checkFloatMemberSize(ft, size);
+
+    return getMaxFloatCompressedSize(ft, size);
 }
 
 std::tuple<int64_t, int64_t> max_any_compressed_output_size(
-    const std::vector<torch::Tensor>& ts) {
+    const std::vector<torch::Tensor>& ts,
+    int64_t blockSize = kDefaultBlockSize) {
+    validateBlockSize(blockSize);
     auto sizes = getTotalAndMaxSize(ts);
     int64_t maxBytes = std::get<1>(sizes) * ts[0].element_size();
 
-    return std::make_tuple(ts.size(), getMaxCompressedSize(maxBytes));
+    checkByteMemberSize(maxBytes, uint32_t(blockSize));
+
+    return std::make_tuple(ts.size(),
+                           getMaxCompressedSize(maxBytes, uint32_t(blockSize)));
 }
 
-int64_t max_any_compressed_size(int64_t bytes) {
-    return getMaxCompressedSize(bytes);
+int64_t max_any_compressed_size(int64_t bytes,
+                                int64_t blockSize = kDefaultBlockSize) {
+    validateBlockSize(blockSize);
+    checkByteMemberSize(bytes, uint32_t(blockSize));
+
+    return getMaxCompressedSize(bytes, uint32_t(blockSize));
+}
+
+int64_t max_uncompressed_size(int64_t blockSize = kDefaultBlockSize) {
+    validateBlockSize(blockSize);
+    return getMaxUncompressedSize(uint32_t(blockSize));
 }
 
 //////////////////////
@@ -243,8 +308,17 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
     bool compressAsFloat, StackDeviceMemory& res,
     const std::vector<torch::Tensor>& tIns, bool checksum,
     const std::optional<torch::Tensor>& outCompressed,
-    const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel) {
+    const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel,
+    int64_t blockSize = kDefaultBlockSize) {
     TORCH_CHECK(!tIns.empty());
+
+    validateBlockSize(blockSize);
+    if (compressAsFloat) {
+        TORCH_CHECK(blockSize == kDefaultBlockSize,
+                    "dietgpu: block_size is only supported on the byte path "
+                    "(compress_as_float=False); the float codec uses ",
+                    kDefaultBlockSize);
+    }
 
     // All computation will take place on this device
     int dev = tIns.front().get_device();
@@ -252,7 +326,7 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
 
     auto maxOutputSize = compressAsFloat
                              ? max_float_compressed_output_size(tIns)
-                             : max_any_compressed_output_size(tIns);
+                             : max_any_compressed_output_size(tIns, blockSize);
 
     //
     // Validate input and validate / construct output
@@ -309,7 +383,8 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
                       (uint32_t*)sizes.data_ptr(),
                       at::cuda::getCurrentCUDAStream());
     } else {
-        auto config = ANSCodecConfig(kDefaultPrecision, checksum, singleKernel);
+        auto config = ANSCodecConfig(kDefaultPrecision, checksum, singleKernel,
+                                     blockSize);
 
         ansEncodeBatchPointer(res, config, tIns.size(), inPtrs.data(),
                               inSize.data(), nullptr, compPtrs.data(),
@@ -327,7 +402,8 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data(
     bool compressAsFloat, const std::vector<torch::Tensor>& tIns, bool checksum,
     const std::optional<torch::Tensor>& tempMem,
     const std::optional<torch::Tensor>& outCompressed,
-    const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel) {
+    const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel,
+    int64_t blockSize = kDefaultBlockSize) {
     TORCH_CHECK(!tIns.empty());
 
     // All computation will take place on this device; set before creating the
@@ -340,7 +416,8 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data(
 
     // The rest of the validation takes place here
     return compress_data_res(compressAsFloat, res, tIns, checksum,
-                             outCompressed, outCompressedSizes, singleKernel);
+                             outCompressed, outCompressedSizes, singleKernel,
+                             blockSize);
 }
 
 std::tuple<std::vector<torch::Tensor>, torch::Tensor, int64_t>
@@ -349,12 +426,21 @@ compress_data_split_size(bool compressAsFloat, const torch::Tensor& tIn,
                          const std::optional<torch::Tensor>& tempMem,
                          const std::optional<torch::Tensor>& outCompressed,
                          const std::optional<torch::Tensor>& outCompressedSizes,
-                         bool singleKernel) {
+                         bool singleKernel,
+                         int64_t blockSize = kDefaultBlockSize) {
     // All computation will take place on this device; set before creating the
     // GpuResources object
     int dev = tIn.get_device();
     DeviceScope device(dev);
     auto stream = at::cuda::getCurrentCUDAStream();
+
+    validateBlockSize(blockSize);
+    if (compressAsFloat) {
+        TORCH_CHECK(blockSize == kDefaultBlockSize,
+                    "dietgpu: block_size is only supported on the byte path "
+                    "(compress_as_float=False); the float codec uses ",
+                    kDefaultBlockSize);
+    }
 
     validateTempMem(tempMem, dev);
 
@@ -402,9 +488,15 @@ compress_data_split_size(bool compressAsFloat, const torch::Tensor& tIn,
         }
     }
 
+    if (compressAsFloat) {
+        checkFloatMemberSize(floatType, maxSize);
+    } else {
+        checkByteMemberSize(maxSize, uint32_t(blockSize));
+    }
+
     auto maxCompressedBytes =
         compressAsFloat ? getMaxFloatCompressedSize(floatType, maxSize)
-                        : getMaxCompressedSize(maxSize);
+                        : getMaxCompressedSize(maxSize, uint32_t(blockSize));
 
     // Validate output
     auto comp = resolveCompressedOutput(outCompressed, numInBatch,
@@ -426,7 +518,8 @@ compress_data_split_size(bool compressAsFloat, const torch::Tensor& tIn,
                                // FIXME: int32_t versus uint32_t
                                (uint32_t*)sizes.data_ptr(), stream);
     } else {
-        auto config = ANSCodecConfig(kDefaultPrecision, checksum, singleKernel);
+        auto config = ANSCodecConfig(kDefaultPrecision, checksum, singleKernel,
+                                     blockSize);
 
         ansEncodeBatchSplitSize(res, config, numInBatch, tIn.data_ptr(),
                                 // FIXME: int32_t versus uint32_t
@@ -445,7 +538,8 @@ compress_data_split_size(bool compressAsFloat, const torch::Tensor& tIn,
 
 std::vector<torch::Tensor> compress_data_simple(
     bool compressAsFloat, const std::vector<torch::Tensor>& tIns, bool checksum,
-    const std::optional<int64_t>& tempMem, bool singleKernel) {
+    const std::optional<int64_t>& tempMem, bool singleKernel,
+    int64_t blockSize = kDefaultBlockSize) {
     TORCH_CHECK(!tIns.empty());
 
     std::tuple<torch::Tensor, torch::Tensor, int64_t> comp;
@@ -457,12 +551,14 @@ std::vector<torch::Tensor> compress_data_simple(
                                          .dtype(at::ScalarType::Byte));
 
         // rest of validation takes place here
-        comp = compress_data(compressAsFloat, tIns, checksum, scratch,
-                             std::nullopt, std::nullopt, singleKernel);
+        comp =
+            compress_data(compressAsFloat, tIns, checksum, scratch,
+                          std::nullopt, std::nullopt, singleKernel, blockSize);
     } else {
         // rest of validation takes place here
-        comp = compress_data(compressAsFloat, tIns, checksum, std::nullopt,
-                             std::nullopt, std::nullopt, singleKernel);
+        comp =
+            compress_data(compressAsFloat, tIns, checksum, std::nullopt,
+                          std::nullopt, std::nullopt, singleKernel, blockSize);
     }
 
     auto& compMatrix_dev = std::get<0>(comp);
@@ -806,23 +902,28 @@ TORCH_LIBRARY_FRAGMENT(dietgpu, m) {
     // compression sizes
     m.def("max_float_compressed_output_size(Tensor[] ts) -> (int, int)");
     m.def("max_float_compressed_size(Tensor dtype, int size) -> int");
-    m.def("max_any_compressed_output_size(Tensor[] ts) -> (int, int)");
-    m.def("max_any_compressed_size(int bytes) -> int");
+    m.def(
+        "max_any_compressed_output_size(Tensor[] ts, int block_size=4096) -> "
+        "(int, int)");
+    m.def("max_any_compressed_size(int bytes, int block_size=4096) -> int");
+    m.def("max_uncompressed_size(int block_size=4096) -> int");
 
     // data compress
     m.def(
         "compress_data(bool compress_as_float, Tensor[] ts_in, bool "
         "checksum=False, Tensor? temp_mem=None, Tensor? out_compressed=None, "
-        "Tensor? out_compressed_bytes=None, bool single_kernel=False) -> "
+        "Tensor? out_compressed_bytes=None, bool single_kernel=False, "
+        "int block_size=4096) -> "
         "(Tensor, Tensor, int)");
     m.def(
         "compress_data_split_size(bool compress_as_float, Tensor t_in, Tensor "
         "t_in_split_sizes, bool checksum=False, Tensor? temp_mem=None, Tensor? "
         "out_compressed=None, Tensor? out_compressed_bytes=None, bool "
-        "single_kernel=False) -> (Tensor[], Tensor, int)");
+        "single_kernel=False, int block_size=4096) -> (Tensor[], Tensor, int)");
     m.def(
         "compress_data_simple(bool compress_as_float, Tensor[] ts_in, bool "
-        "checksum=False, int? temp_mem=67108864, bool single_kernel=False) -> "
+        "checksum=False, int? temp_mem=67108864, bool single_kernel=False, "
+        "int block_size=4096) -> "
         "Tensor[]");
 
     // data decompress
@@ -849,6 +950,8 @@ TORCH_LIBRARY(dietgpu, m) {
            TORCH_FN(dietgpu::max_any_compressed_output_size));
     m.impl(TORCH_SELECTIVE_NAME("dietgpu::max_any_compressed_size"),
            TORCH_FN(dietgpu::max_any_compressed_size));
+    m.impl(TORCH_SELECTIVE_NAME("dietgpu::max_uncompressed_size"),
+           TORCH_FN(dietgpu::max_uncompressed_size));
 
     m.impl(TORCH_SELECTIVE_NAME("dietgpu::compress_data"),
            TORCH_FN(dietgpu::compress_data));
