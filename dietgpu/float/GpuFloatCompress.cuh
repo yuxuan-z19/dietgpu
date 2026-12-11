@@ -668,7 +668,7 @@ __launch_bounds__(Threads, kCoopMinBlocksPerSM) void floatCompressCooperative(
         ansEncodeWriteArchive<Threads>(
             tid, headerOut, numBlocks, uncompressedWords,
             counters[batch].tailWords, smemLookup, probBits, false, 0,
-            compressedBytes ? compressedBytes + batch : nullptr);
+            compressedBytes ? compressedBytes + batch : nullptr, BlockSize);
 
         // What was just reported is only the ANS encoded portion; add the float
         // header and the raw remainder, which is what the separate

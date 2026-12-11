@@ -5,13 +5,52 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <limits>
+#include <stdexcept>
+#include <string>
+
 #include "dietgpu/ans/BatchProvider.cuh"
 #include "dietgpu/ans/GpuANSEncode.cuh"
 
 namespace dietgpu {
 
+uint32_t getMaxUncompressedSize() {
+    return getMaxUncompressedSize(kDefaultBlockSize);
+}
+
+uint32_t getMaxUncompressedSize(uint32_t blockSize) {
+    if (!isValidBlockSize(blockSize)) {
+        throw std::runtime_error("dietgpu: unsupported block size " +
+                                 std::to_string(blockSize) +
+                                 "; supported sizes are 4096, 8192, 32768");
+    }
+
+    // Invert the bound below: the archive's size fields are int32. The extra
+    // uint2 + 16 B cover the roundUp(numBlocks, 2) slot and final alignment.
+    constexpr size_t kFixed = sizeof(ANSCoalescedHeader) +
+                              sizeof(uint16_t) * kNumSymbols + sizeof(uint2) +
+                              16;
+    const size_t perBlock = sizeof(ANSWarpState) + sizeof(uint2) +
+                            getMaxBlockSizeCoalesced(blockSize);
+
+    const size_t maxBlocks =
+        (size_t(std::numeric_limits<int32_t>::max()) - kFixed) / perBlock;
+
+    return uint32_t(maxBlocks * blockSize);
+}
+
 uint32_t getMaxCompressedSize(uint32_t uncompressedBytes) {
-    uint32_t blocks = divUp(uncompressedBytes, kDefaultBlockSize);
+    return getMaxCompressedSize(uncompressedBytes, kDefaultBlockSize);
+}
+
+uint32_t getMaxCompressedSize(uint32_t uncompressedBytes, uint32_t blockSize) {
+    if (!isValidBlockSize(blockSize)) {
+        throw std::runtime_error("dietgpu: unsupported block size " +
+                                 std::to_string(blockSize) +
+                                 "; supported sizes are 4096, 8192, 32768");
+    }
+
+    uint32_t blocks = divUp(uncompressedBytes, blockSize);
 
     // The archive overhead grows with the block count -- one ANSWarpState and
     // one uint2 of block words per block -- so it has to be asked for `blocks`
@@ -24,12 +63,25 @@ uint32_t getMaxCompressedSize(uint32_t uncompressedBytes) {
     // a 256 symbol / 10 bit table caps the average below 1.0x -- but a bound
     // that is wrong in the unsafe direction is not a bound.
     size_t rawSize = ANSCoalescedHeader::getCompressedOverhead(blocks);
-    rawSize += (size_t)getMaxBlockSizeCoalesced(kDefaultBlockSize) * blocks;
+    rawSize += (size_t)getMaxBlockSizeCoalesced(blockSize) * blocks;
 
     // When used in batches, we must align everything to 16 byte boundaries (due
     // to uint4 read/writes)
     rawSize = roundUp(rawSize, sizeof(uint4));
-    CHECK_LE(rawSize, std::numeric_limits<int32_t>::max());
+
+    // Was CHECK_LE (glog -> abort, uncatchable from Python). The torch binding
+    // pre-checks this too, so Python gets a message naming the shard size.
+    if (rawSize > size_t(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error(
+            "dietgpu: a batch member of " + std::to_string(uncompressedBytes) +
+            " uncompressed bytes needs a " + std::to_string(rawSize) +
+            " byte archive, which does not fit the archive's int32 size "
+            "fields; "
+            "the largest supported member at block size " +
+            std::to_string(blockSize) + " is " +
+            std::to_string(getMaxUncompressedSize(blockSize)) +
+            " bytes -- split the input into smaller batch members");
+    }
 
     return rawSize;
 }
@@ -44,9 +96,10 @@ void ansEncodeBatchStride(StackDeviceMemory& res, const ANSCodecConfig& config,
         BatchProviderStride((void*)in_dev, inPerBatchStride, inPerBatchSize);
     auto outProvider = BatchProviderStride(out_dev, outPerBatchStride);
 
-    ansEncodeBatchDevice(res, config, numInBatch, inProvider, histogram_dev,
-                         inPerBatchSize,  // max size
-                         outProvider, outSize_dev, stream);
+    ansEncodeBatchDeviceDispatch(res, config, numInBatch, inProvider,
+                                 histogram_dev,
+                                 inPerBatchSize,  // max size
+                                 outProvider, outSize_dev, stream);
 }
 
 void ansEncodeBatchPointer(StackDeviceMemory& res, const ANSCodecConfig& config,
@@ -75,8 +128,9 @@ void ansEncodeBatchPointer(StackDeviceMemory& res, const ANSCodecConfig& config,
         auto outProvider =
             BatchProviderInlinePointer<kBSLimit>(numInBatch, out);
 
-        ansEncodeBatchDevice(res, config, numInBatch, inProvider, histogram_dev,
-                             maxSize, outProvider, outSize_dev, stream);
+        ansEncodeBatchDeviceDispatch(res, config, numInBatch, inProvider,
+                                     histogram_dev, maxSize, outProvider,
+                                     outSize_dev, stream);
 
         return;
     }
@@ -100,8 +154,9 @@ void ansEncodeBatchPointer(StackDeviceMemory& res, const ANSCodecConfig& config,
         BatchProviderPointer((void**)in_dev.data(), inSize_dev.data());
     auto outProvider = BatchProviderPointer(out_dev.data());
 
-    ansEncodeBatchDevice(res, config, numInBatch, inProvider, histogram_dev,
-                         maxSize, outProvider, outSize_dev, stream);
+    ansEncodeBatchDeviceDispatch(res, config, numInBatch, inProvider,
+                                 histogram_dev, maxSize, outProvider,
+                                 outSize_dev, stream);
 }
 
 void ansEncodeBatchSplitSize(StackDeviceMemory& res,
@@ -149,8 +204,9 @@ void ansEncodeBatchSplitSize(StackDeviceMemory& res,
 
     auto outProvider = BatchProviderStride(out_dev, outStride);
 
-    ansEncodeBatchDevice(res, config, numInBatch, inProvider, histogram_dev,
-                         maxSplitSize, outProvider, outSize_dev, stream);
+    ansEncodeBatchDeviceDispatch(res, config, numInBatch, inProvider,
+                                 histogram_dev, maxSplitSize, outProvider,
+                                 outSize_dev, stream);
 }
 
 }  // namespace dietgpu

@@ -284,7 +284,7 @@ def test_uint8_float8_payload():
 
     They are not byte-identical to each other -- but neither are any two archives
     of the same multi-block input, on either path. That is a property of the
-    encoder, not of float8; see "API design" in README.md.
+    encoder, not of float8; see "Usage notes" in README.md.
 
     Two things to watch:
     * the archive decodes to a flat uint8 tensor, so restore the dtype with
@@ -321,7 +321,7 @@ def test_uint8_float8_payload():
         # Feeding the float8 tensor directly is the same problem as feeding its
         # uint8 view: same symbols, same per-block lengths, so the same archive
         # size and the same decoded bytes. Compare those rather than the archive
-        # bytes themselves, which vary run to run (README.md, "API design").
+        # bytes themselves, which vary run to run (README.md, "Usage notes").
         assert comp.numel() == comp_view.numel()
         assert torch.equal(decompress_one(comp), decompress_one(comp_view))
 
@@ -469,6 +469,168 @@ def test_uint8_large_tensor_roundtrip():
     print(f"  decompress {decomp_ms:.3f} ms ({n / 1e9 / (decomp_ms * 1e-3):.1f} GB/s)")
 
 
+def test_uint8_member_size_limit():
+    """Over-limit members must raise, not abort; the cap is per member.
+
+    A member is capped at ``max_uncompressed_size()`` (~1.56 GiB) by the int32
+    archive fields. Was a glog CHECK_LE (abort/SIGIOT, uncatchable from Python),
+    now a TORCH_CHECK. A batch whose *total* exceeds the cap is still fine.
+    """
+    dev = torch.device("cuda:0")
+    limit = dietgpu.max_uncompressed_size()
+    print(
+        f"\n[size limit] max_uncompressed_size() = {limit} B ({limit / 2**30:.4f} GiB)"
+    )
+
+    # The limit must be the exact accept/reject boundary (bound-only, no alloc).
+    assert dietgpu.max_any_compressed_size(limit) <= 2**31 - 1
+    for over in (limit + 1, 2 << 30):
+        try:
+            dietgpu.max_any_compressed_size(over)
+            raise AssertionError(f"{over} B should have been rejected")
+        except RuntimeError as e:
+            assert "int32" in str(e), str(e)
+    print("  limit is the exact boundary; limit+1 and 2 GiB raise RuntimeError")
+
+    # The float path is capped too, in words.
+    fp16 = torch.empty([0], dtype=torch.float16, device=dev)
+    try:
+        dietgpu.max_float_compressed_size(fp16, limit + 1)
+        raise AssertionError("over-limit float member should have been rejected")
+    except RuntimeError as e:
+        assert "int32" in str(e), str(e)
+    print("  float path over-limit raises too")
+
+    # A real over-sized tensor must raise without killing the process.
+    big = torch.empty([2 << 30], dtype=torch.uint8, device=dev)
+    try:
+        compress_one(big)
+        raise AssertionError("2 GiB member should have been rejected")
+    except RuntimeError as e:
+        print(f"  real 2 GiB tensor rejected: {str(e).splitlines()[0][:88]}")
+    del big
+    torch.cuda.empty_cache()
+
+    # Two members whose *total* exceeds the per-member cap must round-trip.
+    each = 800 * 1024 * 1024
+    assert 2 * each > limit, "test must exceed the per-member cap in total"
+    ts = [torch.randint(0, 65, [each], dtype=torch.uint8, device=dev) for _ in range(2)]
+    temp = torch.empty([int(2 * each * 1.3)], dtype=torch.uint8, device=dev)
+    comp, sizes, _ = dietgpu.compress_data(COMPRESS_AS_FLOAT, ts, True, temp)
+    del temp
+    torch.cuda.empty_cache()
+
+    archives = [comp[i].narrow(0, 0, sizes[i].item()).clone() for i in range(2)]
+    del comp
+    torch.cuda.empty_cache()
+
+    outs = [torch.empty([each], dtype=torch.uint8, device=dev) for _ in range(2)]
+    dtemp = torch.empty([64 * 1024 * 1024], dtype=torch.uint8, device=dev)
+    dietgpu.decompress_data(COMPRESS_AS_FLOAT, archives, outs, True, dtemp)
+    assert all(torch.equal(outs[i], ts[i]) for i in range(2))
+    print(
+        f"  2 x {each / 2**20:.0f} MiB = {2 * each / 2**30:.3f} GiB total "
+        f"(> per-member cap) round-trips byte-exactly"
+    )
+
+
+def test_uint8_block_size():
+    """Opt-in block_size: round-trips, self-describing decode, tuning interface.
+
+    The byte path accepts block_size in {4096, 8192, 32768} (default 4096). A
+    larger block amortizes the per-block header -- best ratio on sparse data --
+    at the cost of decode latency. The archive records its block size, so decode
+    needs no block_size argument and a batch may mix sizes. measure_block_size()
+    reports ratio/latency per size so the caller can pick one; nothing changes by
+    default.
+    """
+    dev = torch.device("cuda:0")
+    torch.manual_seed(0)
+    temp = make_temp_mem(dev)
+
+    def sparse(n, zero_frac):
+        x = torch.randn(n, device=dev) * (torch.rand(n, device=dev) > zero_frac)
+        return (
+            (x * (448.0 / x.abs().max().item()))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+
+    def roundtrip(t, bs):
+        comp, sizes, _ = dietgpu.compress_data(False, [t], True, temp, block_size=bs)
+        arch = comp[0].narrow(0, 0, int(sizes[0].item())).clone()
+        out = torch.empty(t.numel(), dtype=torch.uint8, device=dev)
+        # decode WITHOUT block_size: the archive must be self-describing
+        dietgpu.decompress_data(False, [arch], [out], True, temp)
+        assert torch.equal(out, t), f"block_size={bs} not byte-exact"
+        return arch.numel()
+
+    print("\n[block size] opt-in block sizes round-trip and self-describe")
+    sp = sparse(1 << 22, 0.99)
+    sizes = {bs: roundtrip(sp, bs) for bs in (4096, 8192, 32768)}
+    for bs, n in sizes.items():
+        print(f"  sp99 block_size={bs}: {n} B ({n / sp.numel():.4f}x)")
+    assert sizes[32768] < sizes[8192] < sizes[4096]
+    roundtrip(sparse(1 << 22, 0.0), 8192)  # dense at a non-default size too
+
+    # A batch whose members were compressed at different block sizes decodes in
+    # one call (decode picks the fast path per block from the archive).
+    a, b = sparse(1 << 20, 0.0), sparse(1 << 20, 0.99)
+    ca, sa, _ = dietgpu.compress_data(False, [a], True, temp, block_size=4096)
+    cb, sb, _ = dietgpu.compress_data(False, [b], True, temp, block_size=32768)
+    aa = ca[0].narrow(0, 0, int(sa[0].item())).clone()
+    ab = cb[0].narrow(0, 0, int(sb[0].item())).clone()
+    oa = torch.empty(a.numel(), dtype=torch.uint8, device=dev)
+    ob = torch.empty(b.numel(), dtype=torch.uint8, device=dev)
+    dietgpu.decompress_data(False, [aa, ab], [oa, ob], True, temp)
+    assert torch.equal(oa, a) and torch.equal(ob, b)
+    print("  mixed 4096+32768 batch decodes together")
+
+    # Capacity bounds move with the block size.
+    assert dietgpu.max_uncompressed_size(32768) > dietgpu.max_uncompressed_size(4096)
+    n = 1 << 24
+    assert dietgpu.max_any_compressed_size(n, 32768) < dietgpu.max_any_compressed_size(
+        n, 4096
+    )
+
+    # An unsupported block size is a catchable error, not an abort.
+    for bad in (1024, 5000, 65536):
+        try:
+            dietgpu.compress_data(False, [a], True, temp, block_size=bad)
+            raise AssertionError(f"block_size={bad} should raise")
+        except RuntimeError as e:
+            assert "block" in str(e)
+    print("  invalid block sizes raise RuntimeError")
+
+    # The float codec is fixed at 4096 and rejects anything else.
+    f = torch.randn(1000, dtype=torch.float16, device=dev)
+    try:
+        dietgpu.compress_data(True, [f], True, temp, block_size=8192)
+        raise AssertionError("float + block_size=8192 should raise")
+    except RuntimeError as e:
+        assert "byte path" in str(e)
+    print("  float path rejects non-default block_size")
+
+    # Tuning interface: measurements cover every candidate. With a generous
+    # latency tolerance the best-ratio size wins (32768 for sparse data, whose
+    # ratio falls monotonically with block size); with a strict tolerance a small
+    # input never picks 32768, whose decode grid is starved of warps there.
+    small = sparse(1 << 18, 0.99)
+    r = dietgpu.measure_block_size(
+        [small], checksum=True, temp_mem=temp, iters=5, max_decode_slowdown=100.0
+    )
+    assert set(r["measurements"]) == {4096, 8192, 32768}
+    assert r["recommended"] == 32768
+    r2 = dietgpu.measure_block_size(
+        [small], checksum=True, temp_mem=temp, iters=5, max_decode_slowdown=1.0
+    )
+    assert r2["recommended"] != 32768
+    print(
+        f"  measure_block_size: unconstrained={r['recommended']}, "
+        f"strict={r2['recommended']}"
+    )
+
+
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("DietGPU requires a CUDA device")
@@ -487,6 +649,8 @@ def main():
         test_uint8_split_size_api,
         test_uint8_edge_cases,
         test_uint8_large_tensor_roundtrip,
+        test_uint8_member_size_limit,
+        test_uint8_block_size,
     ]:
         test()
 

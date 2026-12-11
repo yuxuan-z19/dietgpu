@@ -73,6 +73,11 @@ struct JoinFloatWriter {
         nonCompBlock_ = nonComp_ + block * BlockSize;
     }
 
+    // The float codec is fixed at BlockSize (4096); the decode kernel calls
+    // this uniformly across writers, so accept and ignore the header's block
+    // size.
+    __device__ void setBlockSize(uint32_t) {}
+
     __device__ void write(uint32_t offset, uint8_t sym) {
         auto nonComp = nonCompBlock_[offset];
         outBlock_[offset] = FTI::join(sym, nonComp);
@@ -104,6 +109,9 @@ struct JoinFloatWriter<FloatType::kFloat32, BlockSize> {
             block * BlockSize;
         outBlock_ = out_ + block * BlockSize;
     }
+
+    // Fixed at BlockSize (4096); see the primary JoinFloatWriter::setBlockSize.
+    __device__ void setBlockSize(uint32_t) {}
 
     __device__ void write(uint32_t offset, uint8_t sym) {
         uint32_t nc = uint32_t(nonCompBlock1_[offset]) * 65536U +

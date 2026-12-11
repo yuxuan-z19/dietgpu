@@ -16,10 +16,18 @@ namespace dietgpu {
 
 struct BatchWriter {
     inline __device__ BatchWriter(void* out)
-        : out_((uint8_t*)out), outBlock_(nullptr) {}
+        : out_((uint8_t*)out),
+          outBlock_(nullptr),
+          blockSize_(kDefaultBlockSize) {}
+
+    // The decode kernel sets this from the archive header so output blocks are
+    // placed at the stride the data was actually encoded with
+    // (4096/8192/32768), not a hardcoded default. Defaults to kDefaultBlockSize
+    // for old archives.
+    inline __device__ void setBlockSize(uint32_t bs) { blockSize_ = bs; }
 
     inline __device__ void setBlock(uint32_t block) {
-        outBlock_ = out_ + block * kDefaultBlockSize;
+        outBlock_ = out_ + block * blockSize_;
     }
 
     inline __device__ void write(uint32_t offset, uint8_t sym) {
@@ -28,6 +36,7 @@ struct BatchWriter {
 
     uint8_t* out_;
     uint8_t* outBlock_;
+    uint32_t blockSize_;
 };
 
 struct BatchProviderStride {

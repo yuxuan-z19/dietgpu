@@ -38,6 +38,8 @@ The uint8 tests cover the byte-wise ANS codec (`compress_as_float=False`):
 - Checksum detection of a corrupted archive
 - Shape flattening to a byte stream, empty tensors, non-multiple-of-4 sizes
 - float8 (e4m3fn / e5m2 / fnuz) payloads, including the NaN verification pitfall
+- Opt-in `block_size` (4096 / 8192 / 32768): byte-exact round-trips, self-describing
+  decode, mixed-size batches, and the `measure_block_size` tuning interface
 - Input requirements (contiguous CUDA tensors) and 64 MB throughput
 
 ### Performance Profiling
