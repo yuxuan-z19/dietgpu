@@ -40,6 +40,11 @@ The uint8 tests cover the byte-wise ANS codec (`compress_as_float=False`):
 - float8 (e4m3fn / e5m2 / fnuz) payloads, including the NaN verification pitfall
 - Opt-in `block_size` (4096 / 8192 / 32768): byte-exact round-trips, self-describing
   decode, mixed-size batches, and the `measure_block_size` tuning interface
+- MXFP8 / NVFP4 payload+scale as two batch members (beats concatenation)
+- 2:4 structured sparsity codec: lossless round-trips over all 6 patterns, ratio
+  gain vs the plain byte path, rejection of non-2:4 input
+- Zero-block skipping codec: sparsity-aware bitmap, gain on structured / very-high
+  sparsity, neutrality on moderate random sparsity, edge cases
 - Input requirements (contiguous CUDA tensors) and 64 MB throughput
 
 ### Performance Profiling
@@ -71,6 +76,16 @@ The profiling tests include:
 .venv/bin/python examples/benchmark.py
 ```
 
+### Low-Precision Benchmark
+
+Reproducible FP8/FP4 ratio and throughput numbers for the byte path, plus the
+block-size sweep, MXFP8 two-member layout, and 2:4 structured sparsity:
+
+```bash
+.venv/bin/python examples/low_precision_bench.py
+.venv/bin/python examples/low_precision_bench.py --sizes 16 256 --iters 20
+```
+
 ## Available Examples
 
 - **float_test.py** - Pytest tests for float16, bfloat16, and float32 compression (functional tests)
@@ -83,6 +98,9 @@ The profiling tests include:
   - Pipeline compression mode tests
   - Coverage for bfloat16, float16, float32 with/without temp memory
 - **benchmark.py** - Standalone benchmarking script for performance evaluation (run directly with Python)
+- **low_precision_bench.py** - Standalone FP8/FP4 byte-path benchmark: ratio and
+  throughput vs data form, block-size sweep, MXFP8 two-member layout, and 2:4
+  structured sparsity (run directly with Python)
 
 ## Installation
 
