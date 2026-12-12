@@ -4,29 +4,80 @@ This directory contains example scripts and tests demonstrating how to use the d
 
 ## Running Examples
 
-**Important**: Since dietgpu is installed in the project's virtual environment, use `.venv/bin/python` or `uv run` to execute the scripts:
+All dependencies (`dietgpu`, `torch`, **and `pytest`**) live in the project's
+virtual environment `.venv`, which is **not activated by default**, and `pytest`
+is not installed system-wide. That is why a bare `pytest examples/...` fails with
+`command not found` while `python examples/...` still works. Run tests through
+the venv. Two safe, equivalent ways:
 
 ```bash
+# 1. venv binaries directly (recommended: never mutates the environment)
+.venv/bin/pytest examples/float_test.py
+
+# 2. activate once, then bare `pytest` / `python` work
+source .venv/bin/activate
 pytest examples/float_test.py
 ```
+
+The whole functional suite at once — `[tool.pytest.ini_options]` sets
+`testpaths = ["examples"]`, so from the repo root `pytest` alone is the same as
+`pytest examples/`:
+
+```bash
+.venv/bin/pytest examples/ -v -s
+```
+
+> ⚠️ **Avoid `uv run` / `uv sync` on this machine.** They re-resolve `.venv`
+> against `uv.lock`, which currently pins `torch` to the default-PyPI build
+> (`2.15.0+cu132`, i.e. CUDA 13.2). This host's driver (550.x → CUDA 12.4)
+> cannot load a cu132 torch, so a single `uv run` silently swaps torch, flips
+> `torch.cuda.is_available()` to `False`, and breaks the compiled `dietgpu`
+> extension with an ABI `undefined symbol` error. The working combo is
+> **`torch 2.6.0+cu124`**. Prefer `.venv/bin/pytest` (it does not touch the env);
+> if an `uv run` has already broken it, restore with:
+>
+> ```bash
+> uv pip install 'torch==2.6.0+cu124' --index-url https://download.pytorch.org/whl/cu124
+> uv pip install -e . --no-build-isolation   # rebuild the extension against torch 2.6
+> ```
+
+### Which file runs under what
+
+| Group                                                                                                        | `.venv/bin/python <file>`                             | `.venv/bin/pytest <file>`                                                          | auto-collected by `pytest examples/` |
+| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------ |
+| `float_test.py`, `ans_test.py`, `uint8_test.py`, `bytes_test.py`, `learned_test.py`, `learned_usage_test.py` | ✅ standalone report (via `if __name__ == "__main__"`) | ✅ collects `def test_*()`                                                          | ✅ yes (matches `*_test.py`)          |
+| `float_test_profiling.py`                                                                                    | ✅ runs `unittest.main()`                              | ⚠️ works only when the file is passed explicitly (collected as `unittest.TestCase`) | ❌ no (name is `*_profiling.py`)      |
+| `benchmark.py`, `learned_bench.py`, `learned_vs_batched.py`, `low_precision_bench.py`                        | ✅ runs the benchmark                                  | ⚠️ `0 items collected` (no `test_*`; pytest skips it)                               | ❌ no                                 |
+
+In short: the six `*_test.py` files are **dual-mode** (both runners work),
+`float_test_profiling.py` is dual-mode **if you name the file** under pytest,
+and the four benchmark scripts are **python-only**.
 
 ### Float Compression Test
 
 ```bash
-pytest examples/float_test.py -v
+# pytest
+.venv/bin/pytest examples/float_test.py -v
+
+# or standalone, which prints a per-check report
+.venv/bin/python examples/float_test.py
 ```
 
 ### ANS Compression Test
 
 ```bash
-pytest examples/ans_test.py
+# pytest
+.venv/bin/pytest examples/ans_test.py
+
+# or standalone, which prints a per-check report
+.venv/bin/python examples/ans_test.py
 ```
 
 ### uint8 Compression Test
 
 ```bash
 # pytest (functional tests)
-pytest examples/uint8_test.py -v -s
+.venv/bin/pytest examples/uint8_test.py -v -s
 
 # or standalone, which prints a per-check report
 .venv/bin/python examples/uint8_test.py
@@ -47,19 +98,34 @@ The uint8 tests cover the byte-wise ANS codec (`compress_as_float=False`):
   sparsity, neutrality on moderate random sparsity, edge cases
 - Input requirements (contiguous CUDA tensors) and 64 MB throughput
 
+### Bytes Serialization Test
+
+```bash
+.venv/bin/pytest examples/bytes_test.py -v -s
+
+# or standalone
+.venv/bin/python examples/bytes_test.py
+```
+
+Covers `compress_to_bytes` / `decompress_from_bytes`: byte- and float-path
+round-trips with dtype/shape restoration, float8 payloads, empty / 0-dim /
+non-contiguous inputs, the `device=` argument, file persistence, and rejection
+of truncated or bad-magic containers.
+
 ### Performance Profiling
 
 ```bash
-# Run all profiling tests (recommended)
-python examples/float_test_profiling.py 2>/dev/null
+# Run all profiling tests (recommended: unittest.main() standalone report)
+.venv/bin/python examples/float_test_profiling.py 2>/dev/null
 
-# Or with pytest
-pytest examples/float_test_profiling.py -v -s
+# Or with pytest (the *_profiling.py name does NOT match pytest's default
+# *_test.py glob, so `pytest examples/` skips it — pass the file explicitly)
+.venv/bin/pytest examples/float_test_profiling.py -v -s
 
 # Run specific profiling tests
-pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_multi_size_serial_compression -v -s
-pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_multi_size_batch_compression -v -s
-pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_pipeline_compression_mode -v -s
+.venv/bin/pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_multi_size_serial_compression -v -s
+.venv/bin/pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_multi_size_batch_compression -v -s
+.venv/bin/pytest examples/float_test_profiling.py::TestFloatCodecProfiling::test_pipeline_compression_mode -v -s
 ```
 
 The profiling tests include:
@@ -86,13 +152,69 @@ block-size sweep, MXFP8 two-member layout, and 2:4 structured sparsity:
 .venv/bin/python examples/low_precision_bench.py --sizes 16 256 --iters 20
 ```
 
+### Learned / Context Compression
+
+`dietgpu.learned` codes int32 symbols against **externally supplied** probability
+models. Start with the usage guide, which shows how to build those models:
+
+```bash
+# usage guide: four model sources, end to end, with a readable report
+.venv/bin/python examples/learned_usage_test.py
+.venv/bin/pytest examples/learned_usage_test.py -v -s
+
+# functional coverage of the codec itself
+.venv/bin/pytest examples/learned_test.py -v -s
+
+# throughput / real-archive-ratio benchmark
+.venv/bin/python examples/learned_bench.py
+.venv/bin/python examples/learned_bench.py --interleaves 32 --reuse-buffers
+
+# batched-vs-learned decision figure (writes images/dietgpu_learned_vs_batched.png)
+.venv/bin/python examples/learned_vs_batched.py
+.venv/bin/python examples/learned_vs_batched.py --quick
+```
+
 ## Available Examples
 
-- **float_test.py** - Pytest tests for float16, bfloat16, and float32 compression (functional tests)
-- **ans_test.py** - Pytest tests for byte-level ANS compression (functional tests)
+- **float_test.py** - Dual-mode (`pytest` + standalone) checks for float16,
+  bfloat16, and float32 compression (functional tests)
+- **ans_test.py** - Dual-mode (`pytest` + standalone) checks for byte-level ANS
+  compression (functional tests), including the opt-in external `histogram=`
+  input and mixed-dtype batches
 - **uint8_test.py** - Pytest tests and a standalone report for compressing `torch.uint8`
   tensors with the byte-wise ANS codec: correctness, compression ratio per byte
   distribution, checksum behavior, shape handling, float8 payloads and edge cases
+- **bytes_test.py** - Pytest tests and a standalone report for the
+  `compress_to_bytes` / `decompress_from_bytes` serialization helpers
+- **learned_test.py** - Pytest tests and a standalone report for the learned /
+  context compression mode (`dietgpu.learned`): rANS and tANS round-trips,
+  CompressAI-style `TorchANSInterface`, inverse-CDF lookup, in-stream sentinel
+  bypass (including the full int32 range and 16-bit sign extension), offsets,
+  per-distribution `num_freqs`, tANS lane-group interleave factors, opt-in output
+  buffer reuse, caller-supplied output buffers, compact stream serialization, and
+  guards that the **default** configuration really compresses (ratio measured on
+  the serialized archive, not on payload bits)
+- **learned_usage_test.py** - End-to-end **usage guide** for `dietgpu.learned`:
+  how to build the probability model the codec consumes. Four model sources
+  (static histogram, per-channel context histogram, discretized Gaussian with
+  `offsets`, and a trainable neural entropy model), each verified lossless through
+  encode → serialize → decode on a fresh coder. Also demonstrates the two
+  consistency rules (bit-identical PMFs at both ends, `indexes` as side
+  information) and the headline lesson that **model quality decides the ratio** —
+  a mismatched model makes the archive larger than the input. Includes the
+  `discretized_gaussian_pmf` helper and the numerical traps (clamp in log space
+  before `exp`; floor counts so no symbol quantizes to zero slots)
+- **learned_vs_batched.py** - Generates the **batched-vs-learned decision figure**
+  (`images/dietgpu_learned_vs_batched.png`, 2x2): archive ratio per data scenario,
+  per-call latency vs payload size, learned ratio vs model cross-entropy (with and
+  without a count floor, showing the bypass expansion cliff), and ratio vs number
+  of contexts. All ratios are real serialized archives and every round trip is
+  asserted lossless; prints the underlying tables. `--quick` for a fast pass
+- **learned_bench.py** - Standalone throughput / ratio benchmark for the learned
+  mode (rANS vs tANS across batch size, distribution count and precision).
+  Reports the real serialized archive ratio separately from pure payload
+  entropy efficiency; `--bypass` enables in-stream bypass, `--interleaves G`
+  selects the tANS lane-group width, `--reuse-buffers` enables buffer caching
 - **float_test_profiling.py** - Comprehensive performance profiling with timing, throughput, compression ratio, and memory metrics
   - Multi-size serial/batch compression tests (128MB - 2048MB)
   - Pipeline compression mode tests

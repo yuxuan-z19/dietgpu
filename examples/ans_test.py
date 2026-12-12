@@ -144,6 +144,101 @@ def test_split_decompress():
         assert torch.equal(t, decomp_t)
 
 
+def test_external_histogram():
+    """A caller-supplied exact histogram skips the encoder's histogram kernel.
+
+    The normalized table is a deterministic function of (counts, member size),
+    so an exact external histogram must yield the same compressed sizes as the
+    internal one, and the archives must decode byte-exactly.
+    """
+    dev = torch.device("cuda:0")
+    temp_mem = torch.empty([64 * 1024 * 1024], dtype=torch.uint8, device=dev)
+
+    ts = [
+        torch.randint(0, 65, [100000], dtype=torch.uint8, device=dev),
+        torch.randint(0, 256, [1 << 20], dtype=torch.uint8, device=dev),
+        torch.zeros([8192], dtype=torch.uint8, device=dev),
+    ]
+    hist = torch.stack([torch.bincount(t, minlength=256) for t in ts]).to(torch.int32)
+
+    for checksum in [False, True]:
+        for block_size in [4096, 8192, 32768]:
+            _, sizes_a, _ = dietgpu.compress_data(
+                False, ts, checksum, temp_mem, block_size=block_size
+            )
+            comp_b, sizes_b, _ = dietgpu.compress_data(
+                False,
+                ts,
+                checksum,
+                temp_mem,
+                block_size=block_size,
+                histogram=hist,
+            )
+            assert torch.equal(sizes_a, sizes_b)
+
+            sc = sizes_b.cpu()
+            archives = [
+                comp_b[i].narrow(0, 0, int(sc[i])).clone() for i in range(len(ts))
+            ]
+            outs = [torch.empty_like(t) for t in ts]
+            dietgpu.decompress_data(False, archives, outs, checksum, temp_mem)
+            for a, b in zip(ts, outs):
+                assert torch.equal(a, b)
+
+    # The float path histograms split high bytes, not raw bytes: rejected.
+    try:
+        dietgpu.compress_data(
+            True,
+            [torch.randn(1024, dtype=torch.float16, device=dev)],
+            histogram=hist[:1],
+        )
+        raise AssertionError("float path accepted a histogram")
+    except RuntimeError:
+        pass
+
+    # Wrong dtype / shape are rejected before any launch.
+    for bad in [hist.to(torch.int64), hist[:, :128], hist[:1]]:
+        try:
+            dietgpu.compress_data(False, ts, histogram=bad)
+            raise AssertionError("bad histogram accepted")
+        except RuntimeError:
+            pass
+
+
+def test_mixed_dtype_byte_batch():
+    """The byte path accepts mixed dtypes; the output bound must be in bytes.
+
+    Regression: max_any_compressed_output_size used max(numel) *
+    ts[0].element_size(), so a wide-dtype member behind a narrow one (uint8
+    ahead of float32) under-allocated the output matrix and the encode kernel
+    wrote past it, corrupting adjacent allocations (garbage compressed sizes,
+    checksum mismatches).
+    """
+    dev = torch.device("cuda:0")
+    temp_mem = torch.empty([64 * 1024 * 1024], dtype=torch.uint8, device=dev)
+
+    ts = [
+        torch.empty([0], dtype=torch.uint8, device=dev),
+        torch.tensor(3.5, dtype=torch.float16, device=dev),
+        torch.randn(64, 128, device=dev),  # float32: 4 bytes/elem, widest
+        torch.randint(0, 256, [1 << 16], dtype=torch.uint8, device=dev),
+    ]
+    for checksum in [False, True]:
+        comp, sizes, _ = dietgpu.compress_data(False, ts, checksum, temp_mem)
+        sc = sizes.cpu()
+        # Every reported size must fit the matrix it was written into.
+        assert all(int(s) <= comp.size(1) for s in sc)
+
+        archives = [comp[i].narrow(0, 0, int(sc[i])).clone() for i in range(len(ts))]
+        outs = [
+            torch.empty(t.numel() * t.element_size(), dtype=torch.uint8, device=dev)
+            for t in ts
+        ]
+        dietgpu.decompress_data(False, archives, outs, checksum, temp_mem)
+        for a, b in zip(ts, outs):
+            assert torch.equal(a.reshape(-1).view(torch.uint8), b)
+
+
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("DietGPU requires a CUDA device")
@@ -151,7 +246,14 @@ def main():
     print(f"device: {torch.cuda.get_device_name(0)}")
     print(f"torch:  {torch.__version__}")
 
-    for test in [test_codec, test_empty, test_split_compress, test_split_decompress]:
+    for test in [
+        test_codec,
+        test_empty,
+        test_split_compress,
+        test_split_decompress,
+        test_external_histogram,
+        test_mixed_dtype_byte_batch,
+    ]:
         test()
 
     print("\nall uint8 checks passed")

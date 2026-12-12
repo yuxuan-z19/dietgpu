@@ -310,6 +310,7 @@ add_subdirectory(dietgpu)
 add_subdirectory(dietgpu/utils)
 add_subdirectory(dietgpu/ans)
 add_subdirectory(dietgpu/float)
+add_subdirectory(dietgpu/learned)
 
 # Installation rules.
 # SKBUILD is set by scikit-build-core. In that case the layout has to mirror
@@ -329,13 +330,13 @@ if(SKBUILD)
         LIBRARY DESTINATION dietgpu
         COMPONENT python
     )
-    install(TARGETS gpu_float_compress gpu_ans dietgpu_utils ng-log
+    install(TARGETS gpu_float_compress gpu_ans gpu_learned dietgpu_utils ng-log
         LIBRARY DESTINATION dietgpu/lib
         COMPONENT python
     )
 else()
     # Regular cmake build (for development)
-    install(TARGETS dietgpu gpu_float_compress gpu_ans dietgpu_utils ng-log
+    install(TARGETS dietgpu gpu_float_compress gpu_ans gpu_learned dietgpu_utils ng-log
         LIBRARY DESTINATION lib
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin

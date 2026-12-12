@@ -169,6 +169,30 @@ void validateTempMem(const std::optional<torch::Tensor>& tempMem, int dev) {
     }
 }
 
+// Validate an optional caller-supplied symbol histogram (byte path only): one
+// 256-entry row of exact byte counts per batch member, letting the encoder skip
+// its histogram kernel. The counts must match the data exactly -- normalization
+// divides by the member's true size, and a symbol present in the data but
+// absent from the histogram gets probability zero and corrupts the archive --
+// which is the caller's contract, not something checked here (checking would
+// mean recomputing the histogram this argument exists to skip).
+void validateHistogram(const std::optional<torch::Tensor>& histogram,
+                       int64_t numInBatch, int dev) {
+    if (histogram) {
+        TORCH_CHECK(histogram->device().type() == at::kCUDA,
+                    "histogram must be a CUDA tensor");
+        TORCH_CHECK(histogram->get_device() == dev,
+                    "histogram is on the wrong device");
+        TORCH_CHECK(histogram->is_contiguous(), "histogram must be contiguous");
+        TORCH_CHECK(histogram->dtype() == torch::kInt,
+                    "histogram must have dtype torch.int32");
+        TORCH_CHECK(histogram->dim() == 2 && histogram->size(0) == numInBatch &&
+                        histogram->size(1) == kNumSymbols,
+                    "histogram must have shape [", numInBatch, ", ",
+                    kNumSymbols, "], got ", histogram->sizes());
+    }
+}
+
 // Wrap an optional scratch buffer in a StackDeviceMemory. The DeviceScope for
 // `dev` must already be active. With no buffer given, StackDeviceMemory falls
 // back to allocating its own.
@@ -276,8 +300,17 @@ std::tuple<int64_t, int64_t> max_any_compressed_output_size(
     const std::vector<torch::Tensor>& ts,
     int64_t blockSize = kDefaultBlockSize) {
     validateBlockSize(blockSize);
-    auto sizes = getTotalAndMaxSize(ts);
-    int64_t maxBytes = std::get<1>(sizes) * ts[0].element_size();
+
+    // The byte path accepts any mix of dtypes, so the bound must be the largest
+    // member *in bytes*: max numel times one element_size. It used to be
+    // max(numel) * ts[0].element_size(), which under-allocated the output
+    // matrix whenever a later member had a wider dtype than the first (e.g. a
+    // uint8 member ahead of a float32 one); the encode kernel then wrote past
+    // the matrix and corrupted whatever the allocator placed next to it.
+    int64_t maxBytes = 0;
+    for (auto& t : ts) {
+        maxBytes = std::max(maxBytes, t.numel() * t.element_size());
+    }
 
     checkByteMemberSize(maxBytes, uint32_t(blockSize));
 
@@ -309,7 +342,8 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
     const std::vector<torch::Tensor>& tIns, bool checksum,
     const std::optional<torch::Tensor>& outCompressed,
     const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel,
-    int64_t blockSize = kDefaultBlockSize) {
+    int64_t blockSize = kDefaultBlockSize,
+    const std::optional<torch::Tensor>& histogram = std::nullopt) {
     TORCH_CHECK(!tIns.empty());
 
     validateBlockSize(blockSize);
@@ -318,11 +352,17 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
                     "dietgpu: block_size is only supported on the byte path "
                     "(compress_as_float=False); the float codec uses ",
                     kDefaultBlockSize);
+        TORCH_CHECK(!histogram,
+                    "dietgpu: histogram is only supported on the byte path "
+                    "(compress_as_float=False); the float codec histograms the "
+                    "split high bytes, not the raw tensor bytes");
     }
 
     // All computation will take place on this device
     int dev = tIns.front().get_device();
     DeviceScope device(dev);
+
+    validateHistogram(histogram, tIns.size(), dev);
 
     auto maxOutputSize = compressAsFloat
                              ? max_float_compressed_output_size(tIns)
@@ -386,11 +426,12 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data_res(
         auto config = ANSCodecConfig(kDefaultPrecision, checksum, singleKernel,
                                      blockSize);
 
-        ansEncodeBatchPointer(res, config, tIns.size(), inPtrs.data(),
-                              inSize.data(), nullptr, compPtrs.data(),
-                              // FIXME: int32_t versus uint32_t
-                              (uint32_t*)sizes.data_ptr(),
-                              at::cuda::getCurrentCUDAStream());
+        ansEncodeBatchPointer(
+            res, config, tIns.size(), inPtrs.data(), inSize.data(),
+            histogram ? (const uint32_t*)histogram->data_ptr() : nullptr,
+            compPtrs.data(),
+            // FIXME: int32_t versus uint32_t
+            (uint32_t*)sizes.data_ptr(), at::cuda::getCurrentCUDAStream());
     }
 
     // how much temporary memory we actually used
@@ -403,7 +444,8 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data(
     const std::optional<torch::Tensor>& tempMem,
     const std::optional<torch::Tensor>& outCompressed,
     const std::optional<torch::Tensor>& outCompressedSizes, bool singleKernel,
-    int64_t blockSize = kDefaultBlockSize) {
+    int64_t blockSize = kDefaultBlockSize,
+    const std::optional<torch::Tensor>& histogram = std::nullopt) {
     TORCH_CHECK(!tIns.empty());
 
     // All computation will take place on this device; set before creating the
@@ -417,7 +459,7 @@ std::tuple<torch::Tensor, torch::Tensor, int64_t> compress_data(
     // The rest of the validation takes place here
     return compress_data_res(compressAsFloat, res, tIns, checksum,
                              outCompressed, outCompressedSizes, singleKernel,
-                             blockSize);
+                             blockSize, histogram);
 }
 
 std::tuple<std::vector<torch::Tensor>, torch::Tensor, int64_t>
@@ -913,7 +955,7 @@ TORCH_LIBRARY_FRAGMENT(dietgpu, m) {
         "compress_data(bool compress_as_float, Tensor[] ts_in, bool "
         "checksum=False, Tensor? temp_mem=None, Tensor? out_compressed=None, "
         "Tensor? out_compressed_bytes=None, bool single_kernel=False, "
-        "int block_size=4096) -> "
+        "int block_size=4096, Tensor? histogram=None) -> "
         "(Tensor, Tensor, int)");
     m.def(
         "compress_data_split_size(bool compress_as_float, Tensor t_in, Tensor "

@@ -27,7 +27,7 @@ call below passes ``compress_as_float=False``:
 
 Run under pytest::
 
-    pytest examples/uint8_test.py -v -s
+    .venv/bin/pytest examples/uint8_test.py -v -s
 
 or standalone, which prints a report for every check::
 

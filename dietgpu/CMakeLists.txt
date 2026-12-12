@@ -1,11 +1,14 @@
 add_library(dietgpu SHARED
   DietGpu.cpp
+  LearnedBindings.cpp
 )
 add_dependencies(dietgpu
   gpu_float_compress
+  gpu_learned
 )
 target_link_libraries(dietgpu PRIVATE
   gpu_float_compress
+  gpu_learned
   glog::glog
   ${TORCH_LIBRARIES}
 )

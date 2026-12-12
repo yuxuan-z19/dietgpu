@@ -5,12 +5,13 @@
 
 > **Note:** This is a fork of the original [DietGPU](https://github.com/facebookresearch/dietgpu) project by Meta Platforms (now archived), with modernization updates, improved packaging, and support for CUDA-compatible accelerators beyond NVIDIA (e.g. Alibaba T-Head PPU).
 
-DietGPU is a library for fast specialized lossless compression of data on CUDA-compatible devices, meant for ML/HPC applications. It contains the first publicly available GPU-based generalized [asymmetric numeral system (ANS)](https://en.wikipedia.org/wiki/Asymmetric_numeral_systems) compressor and decompressor, a GPU analogue to Yann Collet's [FSE](https://github.com/Cyan4973/FiniteStateEntropy) library. It consists of two parts:
+DietGPU is a library for fast specialized lossless compression of data on CUDA-compatible devices, meant for ML/HPC applications. It contains the first publicly available GPU-based generalized [asymmetric numeral system (ANS)](https://en.wikipedia.org/wiki/Asymmetric_numeral_systems) compressor and decompressor, a GPU analogue to Yann Collet's [FSE](https://github.com/Cyan4973/FiniteStateEntropy) library. It consists of three parts:
 
 - **ANS entropy codec**: a byte-oriented rANS entropy coder operating at ~250-410 GB/s on an A100 for reasonable data sizes.
 - **Floating point codec**: fast lossless compression of unstructured floating point data (the high byte of each word goes through ANS, the rest is stored raw), operating at ~250-600 GB/s on an A100.
+- **Learned / context codec** (`dietgpu.learned`): rANS and tANS over int32 symbols against **externally supplied** probability models, with a per-symbol distribution index — the entropy-coding layer for learned / neural compression ([CompressAI](https://github.com/InterDigitalInc/CompressAI) / [torchac](https://github.com/fab-jul/torchac) / [torch_ans](https://github.com/worldlife123/torch_ans) style). See [when to use it instead of the bulk path](#when-to-use-learned-vs-the-bulk-path).
 
-Both are available as C++ (raw device pointers) and Python/PyTorch (tensor) APIs. The emphasis is speed over compression ratio: spending GPU compute to shrink data sent over PCIe / NVLink / Ethernet / InfiniBand can raise effective interconnect speed by 10-30%, which translates into end-to-end gains for large-scale distributed training.
+All three are available as C++ (raw device pointers) and Python/PyTorch (tensor) APIs. The emphasis is speed over compression ratio: spending GPU compute to shrink data sent over PCIe / NVLink / Ethernet / InfiniBand can raise effective interconnect speed by 10-30%, which translates into end-to-end gains for large-scale distributed training.
 
 ## Installation
 
@@ -123,7 +124,59 @@ for orig, decomp in zip(tensors, out):
     assert torch.equal(orig, decomp)
 ```
 
-`compress_data_split_size` / `decompress_data_split_size` compress one tensor as several independently compressed parts and reassemble them into a single output. See [examples/](examples/) for these and more (float8 payloads, MXFP two-member layout, 2:4 sparsity, preallocated buffers, profiling, and `low_precision_bench.py` for reproducible FP8/FP4 ratio and throughput numbers), and the upstream [wiki](https://github.com/facebookresearch/dietgpu/wiki) for design documentation. Verify the install with `dietgpu.__version__` and the round trip above.
+`compress_data_split_size` / `decompress_data_split_size` split one tensor into independently compressed parts and reassemble a single output. See [examples/](examples/) for these and more (float8, MXFP two-member layout, 2:4 sparsity, preallocated buffers, `low_precision_bench.py`), and the upstream [wiki](https://github.com/facebookresearch/dietgpu/wiki). Verify the install with `dietgpu.__version__` and the round trip above.
+
+### Serialization to bytes
+
+For checkpoints or any storage that speaks Python bytes rather than CUDA tensors, `compress_to_bytes` / `decompress_from_bytes` wrap the archives in a small self-describing container that records each member's dtype and shape, so the restored tensors need no `view` / `reshape`:
+
+```python
+data = dietgpu.compress_to_bytes(True, tensors, checksum=True)   # -> bytes
+restored = dietgpu.decompress_from_bytes(data, checksum=True)    # -> list[Tensor]
+# restored matches the originals in dtype, shape and values; device= can
+# place the results elsewhere (decompression itself runs on CUDA).
+```
+
+### Learned / context API
+
+For learned / neural compression, where the probability model comes from your
+network rather than from the data's own histogram:
+
+```python
+# continues from the example above
+from dietgpu import learned
+
+pmf = torch.rand(64, 256, device=dev)          # your model's PMFs [num_dist, alphabet]
+pmf = pmf / pmf.sum(dim=1, keepdim=True)
+coder = learned.TorchANSInterface(freq_precision=12, device=dev)
+coder.init_params(pmf)                        # quantize once, reuse across calls
+
+symbols = torch.randint(0, 256, (2048, 1024), dtype=torch.int32, device=dev)
+indexes = torch.randint(0, 64, (2048, 1024), dtype=torch.int32, device=dev)
+stream = coder.encode_with_indexes(symbols, indexes)   # indexes routes each symbol
+assert torch.equal(coder.decode_with_indexes(stream, indexes), symbols)
+
+blob = stream.to_bytes()                      # compact archive, no table inside
+# the decoder rebuilds the SAME pmf, then:
+# learned.LearnedStream.from_bytes(blob, device=dev)
+```
+
+For one-shot use there is a functional form mirroring `dietgpu.compress_data_simple`
+— no instance to manage, at the cost of rebuilding the tables on every call (keep a
+`TorchANSInterface` when coding repeatedly against the same model):
+
+```python
+# continues from the example above
+stream = learned.compress_data_simple(pmf, symbols, indexes)
+restored = learned.decompress_data_simple(stream, pmf, indexes)
+assert torch.equal(restored, symbols)
+# coding parameters travel in the stream; the decoder only needs the same pmf
+# and indexes. Serialize with stream.to_bytes() as above.
+```
+
+See [when to choose it over the bulk path](#when-to-use-learned-vs-the-bulk-path)
+and [examples/learned_usage_test.py](examples/learned_usage_test.py) for building
+real models (histograms, discretized Gaussians, trainable entropy nets).
 
 ## Supported data types
 
@@ -131,38 +184,163 @@ With `compress_as_float=True` (float codec): `torch.float16`, `torch.bfloat16`, 
 
 With `compress_as_float=False` (byte codec): the dtype is not inspected — the tensor is consumed as `numel * element_size` raw bytes and comes back as a flat `torch.uint8` tensor, so restore dtype and shape with `view`. Any dtype works, but data whose redundancy lives above the byte level will not compress well.
 
-- **float8** (`e4m3fn`, `e4m3fnuz`, `e5m2`, `e5m2fnuz`) must use the byte path: a 1-byte word has nothing to split, and the float codec rejects float8 outright. Compare round trips as bytes rather than with `torch.equal` (NaN is not equal to itself); see `test_uint8_float8_payload` in [examples/uint8_test.py](examples/uint8_test.py).
-- **Packed sub-byte / block-scaled formats** (FP4 E2M1, MXFP8, MXFP4, NVFP4) arrive as a packed `uint8` payload plus a separate `uint8` scale tensor. Pass them as **two batch members**, not concatenated: each member gets its own ANS table, and the near-pure-exponent scale stream compresses far better with its own table (measured ~2.9% better overall). Splitting 1-byte words into exponent/raw streams was measured and does not pay off — the byte codec already exploits the joint byte statistics.
+- **float8** (`e4m3fn`, `e4m3fnuz`, `e5m2`, `e5m2fnuz`) must use the byte path (a 1-byte word has nothing to split; the float codec rejects it). Compare round trips as bytes, not `torch.equal` (NaN != NaN); see [examples/uint8_test.py](examples/uint8_test.py).
+- **Packed sub-byte / block-scaled formats** (FP4 E2M1, MXFP8, MXFP4, NVFP4): pass the packed `uint8` payload and the `uint8` scale tensor as **two batch members**, not concatenated — each gets its own table and the near-pure-exponent scale stream compresses better alone (~2.9% measured). Splitting 1-byte words into exponent/raw streams does not pay off.
 
 ## Usage notes
 
-- **Pass `temp_mem` to decompression too.** With `None`, a scratch region is allocated and freed on every call, which dominates wall clock. Compression staging is ~1.25 bytes per input byte on the byte path and ~0.625 for float16/bfloat16; decompression needs only O(batch size).
-- **Shard along tensor/layer boundaries.** Each batch member gets its own ANS table, so splitting heterogeneous data (different layers, outlier channels, sparse vs dense) is free ratio — measured up to +28% on a mixed-distribution batch, ~0% on homogeneous data. Over-sharding a homogeneous tensor does cost: each member pays a ~544 B fixed header plus per-block state.
-- **Member size limit.** A single batch member is capped at `dietgpu.max_uncompressed_size()` bytes (~1.56 GiB on the byte path; the float path counts words and binds tighter). Above it, compression raises a `RuntimeError`. Shard larger tensors:
+- **Pass `temp_mem` to compression *and* decompression.** With `None` a scratch region is allocated and freed per call, dominating wall clock. Staging is ~1.25 B per input byte (byte path) / ~0.625 (fp16/bf16); decompression needs only O(batch).
+- **Shard along tensor/layer boundaries.** Each member gets its own ANS table, so splitting heterogeneous data is free ratio (up to +28% measured); over-sharding homogeneous data costs a ~544 B header per member.
+- **Member size limit**: `dietgpu.max_uncompressed_size()` bytes (~1.56 GiB byte path). Above it compression raises; shard with `flat[i : i + limit]` over `t.view(torch.uint8).reshape(-1)`.
+- **`histogram=` (byte path, opt-in)**: exact per-member byte counts `[len(ts_in), 256]` int32 skip the histogram kernel. Counts must match the data exactly or the archive corrupts; disables `single_kernel`.
+- **Alignment**: byte inputs on a 4-byte boundary; float outputs aligned to the word size. Checked; no 16-byte requirement.
+- **`checksum=True`** verifies integrity at small overhead.
+- **`single_kernel=True`** (opt-in): one cooperative launch, ~11-14% faster up to ~16 MiB/member but ~8% slower at 64 MiB and holds the whole device; falls back with a warning where unsupported. Default block size only.
+- **`block_size=` (byte path, opt-in)**: 4096 / 8192 / 32768. Larger amortizes per-block headers (best on sparse data, ~13% smaller at 99.9% zeros) but hurts decode latency and starves small grids. Tune with `dietgpu.measure_block_size(ts_in)`; the archive records its size so decode needs no argument and batches may mix. Float path fixed at 4096.
+- **2:4 sparsity**: `compress_data_sparse_2to4` / `decompress_data_sparse_2to4` for the Ampere+ layout (2 non-zeros per aligned 4 bytes); ~12% smaller than the byte path on e4m3 2:4. Non-2:4 input raises `ValueError`.
+- **Zero-block skipping**: `compress_data_zeroskip` / `decompress_data_zeroskip` bitmap-skips all-zero blocks; ~26% smaller at 50% block sparsity, ~66% at 99.99% random zeros, neutral at 90-99.9% (use a larger `block_size` there). `zero_block_size` sets granularity.
+- **Archives are not byte-for-byte reproducible** (warp completion order); sizes and decoded output are, and compression is bit-exact lossless.
+- **ANS precision is fixed at 10 bits** here; older precision-9/11 archives cannot be decoded — re-compress.
 
-  ```python
-  limit = dietgpu.max_uncompressed_size()
-  flat = weight.view(torch.uint8).reshape(-1)
-  shards = [flat[i : i + limit] for i in range(0, flat.numel(), limit)]
-  comp, sizes, _ = dietgpu.compress_data(False, shards, checksum=True, temp_mem=temp)
-  ```
+## Learned / context compression mode
 
-- **Alignment**: byte-path inputs must start on a 4-byte boundary; float decompression outputs must be aligned to the float word size (2 or 4 bytes). Both are checked. No path requires 16-byte alignment.
-- **`checksum=True`** verifies data integrity at small overhead.
-- **`single_kernel=True`** (opt-in) compresses in one cooperative launch: ~11-14% faster up to ~16 MiB per member, ~8% slower at 64 MiB (RTX 4090, single member), and it holds the whole device while running. Requests that cannot run cooperatively fall back to the multi-launch path with a one-time warning. Only applies at the default block size.
-- **`block_size=` (byte path, opt-in)**: 4096 (default), 8192 or 32768 bytes per block. A larger block amortizes the per-block header, improving the ratio most on sparse data (measured ~13% smaller archive at 99.9% zeros, 256 MiB) at the cost of decode latency — and on small inputs it starves the decode grid of warps, so keep 4096 there. Call `dietgpu.measure_block_size(ts_in)` on representative data to get the ratio/latency per size and a recommendation, then pass the chosen `block_size` yourself; nothing changes if you never call it. The archive records its block size, so decompression needs no `block_size` and a batch may mix sizes. The float path is fixed at 4096.
-- **2:4 structured sparsity**: `dietgpu.compress_data_sparse_2to4(t)` / `decompress_data_sparse_2to4(arch)` losslessly compress a tensor whose every aligned group of 4 bytes has exactly 2 non-zeros (the Ampere+ sparse tensor-core layout). It splits the data into a pattern-index stream and a non-zero byte stream, each compressed with its own ANS table — measured ~12% smaller than the plain byte path on e4m3 2:4 data (the gain varies with the non-zero byte distribution). Non-2:4 input is rejected with `ValueError`.
-- **Zero-block skipping**: `dietgpu.compress_data_zeroskip(t)` / `decompress_data_zeroskip(arch)` records which fixed-size blocks are entirely zero in a bitmap (a sparsity-aware header) and compresses only the non-zero blocks. Measured ~26% smaller on 50% block-structured sparsity and ~66% at 99.99% random zeros; neutral on moderate random sparsity (90–99.9%), whose blocks hold a few non-zeros — use a larger `block_size` for that case instead. `zero_block_size` sets the granularity (default 4096).
-- **Archives are not byte-for-byte reproducible**: blocks land in warp completion order, so two runs over the same input produce different bytes. Compressed sizes and decoded output are reproducible, and compression is bit-exact lossless.
-- **ANS precision is fixed at 10 bits** in this build; archives written by older dietgpu at precision 9 or 11 cannot be decoded here — re-compress them.
+`dietgpu.learned` is a separate codec for **learned / neural compression** (the
+CompressAI / torchac / torch_ans use case), distinct from the bulk byte/float
+fast path above. It codes int32 symbols against **externally supplied
+distributions** (a model's PMFs), with a per-symbol `indexes` tensor selecting the
+distribution. The decoder rebuilds the same tables from the same PMFs, so the
+bitstream carries no table.
+
+### When to use `learned` vs the bulk path
+
+The deciding question is **where the probability model comes from**. The bulk path
+builds its own histogram of the data and stores the resulting table in the archive;
+`learned` takes the model from you and stores no table, so the decoder must be able to
+rebuild the same PMFs.
+
+|                                                        | bulk `compress_data`                      | `dietgpu.learned`                      |
+| ------------------------------------------------------ | ----------------------------------------- | -------------------------------------- |
+| Probability model                                      | built from the data's own histogram       | **supplied by you** (a model's PMFs)   |
+| Distribution per symbol                                | one table per batch member                | **per symbol**, selected by `indexes`  |
+| Symbol type                                            | `uint8` bytes, or fp16/bf16/fp32 exponent | **int32**; alphabet not capped at 256  |
+| Table in the archive                                   | yes (~544 B header per member)            | **no** — rebuilt from the same PMFs    |
+| Decoder needs                                          | the archive alone                         | the archive **and the identical PMFs** |
+| Float exponent split                                   | yes (`compress_as_float=True`)            | no                                     |
+| Sparsity transforms (2:4, zero-block, `block_size=`)   | yes                                       | no                                     |
+| `checksum=` integrity check, `temp_mem=` scratch reuse | yes                                       | no (needs no scratch; no checksum)     |
+| C++ raw-pointer API                                    | yes (`GpuANSCodec.h`)                     | yes (`learned/LearnedCodec.h`)         |
+| Input shape                                            | arbitrary 1-D members, ~1.56 GiB each     | `[B, N]` rows, one warp per row        |
+
+**Reach for `learned` when:** the entropy-coding stage of a learned / neural
+compressor (a hyperprior or autoregressive model emits a PMF per position —
+`TorchANSInterface` mirrors the CompressAI / torchac contract); different
+positions need different distributions (`indexes` routes each symbol); or the
+symbols are not bytes (int32 indices, alphabet > 256, per-distribution `offsets`
+/ `num_freqs`). In-stream bypass makes any int32 round-trip exactly.
+
+**Stay on the bulk path when:** compressing weights / activations / gradients for
+transfer or all-reduce (no model, byte-level redundancy); the data is fp16 / bf16
+/ fp32 (float exponent split) or FP8 / FP4 / MXFP / NVFP4 (byte path, payload +
+scales as two members); you need the sparsity transforms, `checksum=`,
+`temp_mem=` or the large member cap; or the decoder cannot reproduce the PMFs.
+
+**Measured head to head** (RTX 4090, identical data, both round trips verified lossless):
+
+| Data                                                                                   | bulk path                                     | `learned`                                       |
+| -------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------------------------------------- |
+| 8 MiB of int32 symbols drawn from 64 known skewed PMFs (alphabet 256, per-row context) | 2,856,080 B (0.340x), 61 us enc / 60 us dec   | **2,110,238 B (0.252x), 34 us enc / 37 us dec** |
+| 64 MiB quasi-Gaussian bf16 weights, no model                                           | **float 0.674x, 220 us**; byte 0.808x, 342 us | byte-view, 2 ctx: 0.696x (no exponent split)    |
+
+On the symbol data `learned` is **1.35x smaller and ~1.7x faster** both ways (the byte
+path models four bytes per int32 with one table); on bf16 weights the float codec's
+exponent split wins instead. Ratios are data-dependent — measure your own with
+[examples/learned_bench.py](examples/learned_bench.py).
+
+![batched vs learned: compression effect and overhead](images/dietgpu_learned_vs_batched.png)
+
+Reading the figure (RTX 4090, real serialized archives, all round trips lossless;
+regenerate with `.venv/bin/python examples/learned_vs_batched.py`):
+**(a)** `learned` wins only with a model to exploit (0.252 vs 0.341 at 64 contexts);
+with a single global histogram it ties the byte path (0.834 vs 0.833). On bf16 it can
+code the byte view with a 2-context (high/low byte) model, reaching 0.696 — close to
+but above the float codec's 0.674, since `learned` has no exponent split.
+**(b)** Both paths have a tens-of-us per-call floor; `learned`
+is cheaper to ~16 MiB here, batched decode overtakes past ~64 MiB — pick by your
+typical size. **(c)** Ratio tracks model cross-entropy; without a count floor,
+zero-probability symbols bypass at 32 bits and the archive **expands past 1.0**.
+**(d)** With genuinely different contexts the gain grows with K (~1.9x here); with
+K=1 expect little.
+
+Caveats: `learned` is row-oriented (needs thousands of rows to saturate; below that
+you pay a flat ~14-20 us dispatch), and `use_bypass=False` makes out-of-range symbols
+a contract violation.
+
+### API and options
+
+The [Quick start](#learned--context-api) shows the high-level `TorchANSInterface`
+(`init_params` / `encode_with_indexes` / `decode_with_indexes`). Low-level tensor ops
+(`build_tables` / `encode` / `decode`, and `tans_*`) expose the buffers directly and
+accept caller-supplied `words_out` / `states_out` / `num_words_out` / `out`.
+`init_params` takes float PMFs or int counts plus optional per-distribution `offsets`
+(applied in-kernel) and `num_freqs` (per-distribution alphabet sizes).
+
+- **Variants**: `impl="rans32_16"` (default, warp-interleaved, one warp per row) for
+  large batches; `impl="tans32"` / `"tans16"` / `"tans8"` (FSE table-driven,
+  single-access decode) for decode-heavy small-alphabet workloads. The three tANS
+  names differ only in the table-log cap they enforce (15 / 15 / 7) and share one kernel.
+- **tANS interleave**: `num_interleaves` in `{1,2,4,8,32}` lets G lanes share a row's
+  payload cursor, trading archive size for throughput; default 1 is the smallest
+  archive. rANS accepts only 32.
+- **Buffer reuse**: `reuse_buffers=True` caches outputs keyed by `(B, N)`; a returned
+  tensor is **overwritten by the next same-shape call**, so consume or serialize it
+  first. Off by default.
+- **Precision**: `freq_precision` in `[7, 15]`, runtime-parameterized (kernels stay a
+  single instantiation). Decode inverse-CDF table log via `inverse_cdf_precision`
+  (`"auto"` / `-1`, or an int); auto is tuned to the per-distribution row footprint.
+- **Bypass is in-stream**: `use_bypass=True` (default) reserves a sentinel slot; an
+  out-of-range or zero-probability symbol codes as sentinel + `bypass_precision` raw
+  bits (32 default so any int32 round-trips; 16 sign-extends). No per-position side
+  arrays, and in-range symbols cost zero extra bits.
+- **Compact serialization**: `to_bytes()` writes a header, per-row byte lengths, then
+  each row's valid payload only — never the device buffers' worst-case padding.
+  `nbytes()` reports the exact size. Format v2; the pre-release v1 layout is rejected.
+
+### Building the probability model
+
+The codec never builds a model — you supply `freqs [K, S]` and `indexes [B, N]`.
+Sources, cheapest first: a static histogram (`torch.bincount`, `indexes` all zero);
+per-channel / group histograms with `+1` smoothing; an analytic discretized
+distribution (CompressAI `GaussianConditional` style, no training statistics); or a
+hyperprior / autoregressive net trained on the symbols' negative log-likelihood.
+[examples/learned_usage_test.py](examples/learned_usage_test.py) runs all four end to
+end, including a trained tiny entropy model and the `discretized_gaussian_pmf` helper.
+
+Three rules decide success: **the model must fit** (ratio ≈ cross-entropy / 32 bits;
+a mismatched model expands past 1.0 — floor counts to 1 so no symbol quantizes to
+zero slots and bypasses); **both ends must rebuild bit-identical tables**
+(deterministic inference, matching `freq_precision` / `use_bypass` / `offsets` /
+`num_freqs`; this path has **no checksum**, so a mismatched decode is undefined
+behaviour, not an error); and **`indexes` is side information** the decoder must also
+have (transmit it or recompute it).
+
+Throughput / ratio: `examples/learned_bench.py` (rANS ~147 / ~103 Gsymbol/s enc / dec
+amortized at 2048 rows; real archive ~0.25 rANS / ~0.23 tANS of raw int32).
 
 ## How it works
 
-The library is batch-oriented: compression and decompression operate on batches of independent, arbitrarily sized arrays, each with its own ANS statistics and independently decompressible output (float batches must share one dtype). Batch size 1 performs well too — for sufficiently large data it is currently somewhat faster than large batches due to work imbalance. Data is treated as unstructured 1-D arrays, so dimensionality does not matter; below ~512 KiB total, compression overheads usually make DietGPU not worth it.
+Batch-oriented: each member is an independent, arbitrarily sized 1-D array with its
+own ANS statistics and independently decompressible output (float batches share one
+dtype); dimensionality is irrelevant, and below ~512 KiB total the overheads usually
+make compression not worth it. Input is processed in per-warp blocks (4 KiB default,
+8192 / 32768 opt-in via `block_size=`) — a ratio/latency trade-off recorded in the
+archive, so batches may mix sizes. Compression and decompression are each fused into
+a single kernel by default and stay on device; with sized outputs and enough scratch,
+everything is asynchronous except copying per-member compressed sizes to the host.
+`max_any_compressed_size` / `max_float_compressed_size` (and `*_output_size` variants)
+bound the output region to allocate up front.
 
-Input is processed in blocks assigned to individual warps — 4 KiB by default, with 8192 and 32768 available opt-in on the byte path (`block_size=`). Block size is a ratio/latency trade-off: larger blocks amortize per-block headers but lengthen each lane's serial rANS chain and measurably hurt decode latency, especially on small inputs. The archive records its block size and decode selects the matching fast path per block, so sizes can be mixed within a batch and old 4096-only archives still decode. Compression and decompression are each fused into a single kernel by default, and all computation stays on device: with properly sized outputs and enough scratch memory, everything runs asynchronously except copying the per-member compressed sizes back to the host. Since the final compressed size is only known on the GPU, `max_any_compressed_size` / `max_float_compressed_size` (and the `*_output_size` batch variants) bound the output region to allocate up front; the byte-path bounds take the same `block_size`.
-
-The design targets CC 3.5+ GPUs; the optional cooperative single-kernel path needs CC 6.0+ and falls back where unsupported. Upstream was developed on V100/A100; this fork is developed and tested on RTX 4090 (sm_89).
+Targets CC 3.5+; the optional cooperative single-kernel path needs CC 6.0+ and falls
+back where unsupported. Upstream developed on V100/A100; this fork on RTX 4090 (sm_89).
 
 ## Performance
 

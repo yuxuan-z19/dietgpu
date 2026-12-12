@@ -153,9 +153,13 @@ void ansEncodeBatchStride(
     // Stride per separate input compression problem (must be >= inPerBatchSize)
     uint32_t inPerBatchStride,
 
-    // Optional (can be null): region in device memory of size 256 words
-    // containing pre-calculated symbol counts (histogram) of the data to be
-    // compressed
+    // Optional (can be null): device array of numInBatch * 256 uint32 symbol
+    // counts -- one 256-entry histogram per batch member -- which skips the
+    // histogram kernel. The counts must be the exact byte histogram of each
+    // member's input: normalization divides by the member's true size, and a
+    // symbol present in the data but absent from the histogram gets probability
+    // zero and corrupts the archive. Supplying a histogram also rules out the
+    // cooperative single-kernel path, whose first phase computes its own.
     const uint32_t* histogram_dev,
 
     // Region in device memory of size at least
@@ -186,9 +190,13 @@ void ansEncodeBatchPointer(
     // Host array with sizes of batch members
     const uint32_t* inSize,
 
-    // Optional (can be null): region in device memory of size 256 words
-    // containing pre-calculated symbol counts (histogram) of the data to be
-    // compressed
+    // Optional (can be null): device array of numInBatch * 256 uint32 symbol
+    // counts -- one 256-entry histogram per batch member -- which skips the
+    // histogram kernel. The counts must be the exact byte histogram of each
+    // member's input: normalization divides by the member's true size, and a
+    // symbol present in the data but absent from the histogram gets probability
+    // zero and corrupts the archive. Supplying a histogram also rules out the
+    // cooperative single-kernel path, whose first phase computes its own.
     const uint32_t* histogram_dev,
 
     // Host array with addresses of device pointers for the compressed output
@@ -219,9 +227,13 @@ void ansEncodeBatchSplitSize(
     // Each array in the batch is read starting at offset inSplitSizes[i].
     const uint32_t* inSplitSizes,
 
-    // Optional (can be null): region in device memory of size 256 words
-    // containing pre-calculated symbol counts (histogram) of the data to be
-    // compressed
+    // Optional (can be null): device array of numInBatch * 256 uint32 symbol
+    // counts -- one 256-entry histogram per batch member -- which skips the
+    // histogram kernel. The counts must be the exact byte histogram of each
+    // member's input: normalization divides by the member's true size, and a
+    // symbol present in the data but absent from the histogram gets probability
+    // zero and corrupts the archive. Supplying a histogram also rules out the
+    // cooperative single-kernel path, whose first phase computes its own.
     const uint32_t* histogram_dev,
 
     // Device pointer to a matrix of at least size

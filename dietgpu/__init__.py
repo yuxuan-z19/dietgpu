@@ -19,6 +19,8 @@ from pathlib import Path
 import torch
 from torch import Tensor
 
+from dietgpu import learned
+
 # Package version, read from the installed distribution metadata so that it is
 # spelled out in exactly one place (pyproject.toml). A source checkout that was
 # never installed has no metadata to read, which is not worth failing an import
@@ -180,6 +182,7 @@ def compress_data(
     out_compressed_bytes: Tensor | None = None,
     single_kernel: bool = False,
     block_size: int = 4096,
+    histogram: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, int]:
     """
     Compress a batch of tensors.
@@ -205,6 +208,17 @@ def compress_data(
             one for representative data. The float path requires the default
             4096. The size is recorded in the archive, so decompression needs no
             block_size argument.
+        histogram: Optional pre-calculated symbol counts, byte path only
+            (compress_as_float=False): an int32 CUDA tensor of shape
+            [len(ts_in), 256] whose row i is the exact byte histogram of
+            ts_in[i] (e.g. torch.bincount(t.view(torch.uint8).reshape(-1),
+            minlength=256).to(torch.int32)). Skips the encoder's histogram
+            kernel, which pays
+            off when the counts are already available or reused across calls.
+            The counts must match the data exactly: a symbol present in the
+            data but absent from the histogram gets probability zero and
+            corrupts the archive. Supplying a histogram also disables
+            single_kernel (the cooperative kernel computes its own statistics).
 
     Returns:
         Tuple of:
@@ -228,6 +242,7 @@ def compress_data(
         out_compressed_bytes,
         single_kernel,
         block_size,
+        histogram,
     )
 
 
@@ -862,6 +877,147 @@ def decompress_data_zeroskip(
 
 
 # ============================================================================
+# Byte-string serialization (host-side containers)
+# ============================================================================
+
+# compress_data* returns archives as CUDA tensors; persisting them (checkpoint
+# files, object stores, anything that speaks Python bytes) means trimming each
+# row to its reported size, copying to host, and remembering the dtype/shape the
+# byte path does not record. These two helpers do all of that: compress_to_bytes
+# wraps the archives in a small self-describing container, and
+# decompress_from_bytes restores the original tensors -- dtype and shape
+# included -- on any device. Like the 2:4 and zero-block codecs this is a
+# transform layer over the existing APIs; the ANS archive format is unchanged.
+
+# torch dtype -> name and back, for the per-member metadata. Scanning the torch
+# namespace picks up every dtype this torch knows (float8 variants included).
+_DTYPE_TO_NAME = {v: k for k, v in vars(torch).items() if isinstance(v, torch.dtype)}
+_NAME_TO_DTYPE = {k: v for v, k in _DTYPE_TO_NAME.items()}
+
+_BS_MAGIC = b"DGPC"
+_BS_VERSION = 1
+# magic, version, flags (bit 0: compress_as_float), num_members
+_BS_HEADER = struct.Struct("<4sBBI")
+# dtype name length, number of shape dims, archive length in bytes
+_BS_MEMBER = struct.Struct("<HIQ")
+
+
+def compress_to_bytes(
+    compress_as_float: bool,
+    ts_in: list[Tensor],
+    checksum: bool = False,
+    temp_mem: int = 67108864,
+) -> bytes:
+    """Compress a batch of tensors into a single self-describing ``bytes`` object.
+
+    A host-side convenience over :func:`compress_data_simple`: the archives are
+    trimmed to their reported sizes, copied to host, and packed behind a small
+    header recording each member's dtype and shape, so
+    :func:`decompress_from_bytes` restores the original tensors exactly. Useful
+    for checkpoints and any storage that speaks Python bytes rather than CUDA
+    tensors.
+
+    Args:
+        compress_as_float: If True, use the float codec (float16 / bfloat16 /
+            float32, all one dtype); if False, the byte codec (any dtype).
+        ts_in: Non-empty list of CUDA tensors on one device. Non-contiguous
+            inputs are copied to contiguous form first. Empty tensors are
+            allowed and round-trip as metadata-only members.
+        checksum: Include checksums in the underlying ANS archives.
+        temp_mem: Scratch size in bytes, as in :func:`compress_data_simple`.
+
+    Returns:
+        A ``bytes`` container for :func:`decompress_from_bytes`. The container
+        adds a few dozen bytes per member on top of the archives themselves.
+    """
+    if not ts_in:
+        raise ValueError("compress_to_bytes needs at least one tensor")
+    ts_in = [t.contiguous() for t in ts_in]
+    archives = compress_data_simple(compress_as_float, ts_in, checksum, temp_mem)
+
+    out = bytearray(
+        _BS_HEADER.pack(_BS_MAGIC, _BS_VERSION, int(compress_as_float), len(ts_in))
+    )
+    for t, arch in zip(ts_in, archives, strict=True):
+        name = _DTYPE_TO_NAME[t.dtype].encode("ascii")
+        shape = t.shape
+        arch_bytes = arch.cpu().numpy().tobytes()
+        out += _BS_MEMBER.pack(len(name), len(shape), len(arch_bytes))
+        out += name
+        out += struct.pack(f"<{len(shape)}q", *shape)
+        out += arch_bytes
+    return bytes(out)
+
+
+def decompress_from_bytes(
+    data: bytes,
+    checksum: bool = False,
+    temp_mem: int = 67108864,
+    device: torch.device | str = "cuda",
+) -> list[Tensor]:
+    """Decompress a container produced by :func:`compress_to_bytes`.
+
+    Args:
+        data: The container bytes.
+        checksum: Verify checksums (must match the compression setting).
+        temp_mem: Scratch size in bytes, as in :func:`decompress_data_simple`.
+        device: Device for the restored tensors. Decompression itself always
+            runs on a CUDA device; with a non-CUDA device the results are
+            copied there afterwards.
+
+    Returns:
+        The original tensors, with their dtypes and shapes restored.
+    """
+    if len(data) < _BS_HEADER.size:
+        raise ValueError("truncated dietgpu bytes container (header)")
+    magic, version, flags, num_members = _BS_HEADER.unpack_from(data)
+    if magic != _BS_MAGIC or version != _BS_VERSION:
+        raise ValueError("not a dietgpu bytes container (bad magic/version)")
+    compress_as_float = bool(flags & 1)
+
+    dev = torch.device(device)
+    cuda_dev = (
+        dev if dev.type == "cuda" else torch.device("cuda", torch.cuda.current_device())
+    )
+    # frombuffer on an immutable bytes object warns about a non-writable buffer;
+    # a single bytearray copy keeps the per-member views writable and quiet.
+    data = bytearray(data)
+    archives = []
+    metas = []
+    pos = _BS_HEADER.size
+    for _ in range(num_members):
+        if pos + _BS_MEMBER.size > len(data):
+            raise ValueError("truncated dietgpu bytes container (member header)")
+        name_len, ndim, arch_len = _BS_MEMBER.unpack_from(data, pos)
+        pos += _BS_MEMBER.size
+        if pos + name_len + 8 * ndim + arch_len > len(data):
+            raise ValueError("truncated dietgpu bytes container (member body)")
+        name = data[pos : pos + name_len].decode("ascii")
+        pos += name_len
+        if name not in _NAME_TO_DTYPE:
+            raise ValueError(f"unknown dtype in dietgpu bytes container: {name!r}")
+        shape = struct.unpack_from(f"<{ndim}q", data, pos)
+        pos += 8 * ndim
+        # frombuffer keeps the bytes object alive; .to() makes a fresh, aligned
+        # device allocation, which is what the ANS input alignment needs.
+        arch_cpu = torch.frombuffer(data, dtype=torch.uint8, count=arch_len, offset=pos)
+        pos += arch_len
+        archives.append(arch_cpu.to(cuda_dev))
+        metas.append((_NAME_TO_DTYPE[name], shape))
+
+    if not archives:
+        return []
+    outs = decompress_data_simple(compress_as_float, archives, checksum, temp_mem)
+    restored = []
+    for out, (dtype, shape) in zip(outs, metas, strict=True):
+        if not compress_as_float:
+            # The byte path decodes to flat uint8; reinterpret, then reshape.
+            out = out.view(dtype)
+        restored.append(out.reshape(shape).to(dev))
+    return restored
+
+
+# ============================================================================
 # Exports
 # ============================================================================
 
@@ -876,12 +1032,17 @@ __all__ = [
     "compress_data_split_size",
     # Zero-block skipping codec
     "compress_data_zeroskip",
+    # Byte-string serialization
+    "compress_to_bytes",
     # Decompression functions
     "decompress_data",
     "decompress_data_simple",
     "decompress_data_sparse_2to4",
     "decompress_data_split_size",
     "decompress_data_zeroskip",
+    "decompress_from_bytes",
+    # Learned / context compression mode (submodule)
+    "learned",
     "max_any_compressed_output_size",
     "max_any_compressed_size",
     # Utility functions
