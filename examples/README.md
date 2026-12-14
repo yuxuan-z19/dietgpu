@@ -43,15 +43,44 @@ The whole functional suite at once — `[tool.pytest.ini_options]` sets
 
 ### Which file runs under what
 
-| Group                                                                                                        | `.venv/bin/python <file>`                             | `.venv/bin/pytest <file>`                                                          | auto-collected by `pytest examples/` |
-| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------ |
-| `float_test.py`, `ans_test.py`, `uint8_test.py`, `bytes_test.py`, `learned_test.py`, `learned_usage_test.py` | ✅ standalone report (via `if __name__ == "__main__"`) | ✅ collects `def test_*()`                                                          | ✅ yes (matches `*_test.py`)          |
-| `float_test_profiling.py`                                                                                    | ✅ runs `unittest.main()`                              | ⚠️ works only when the file is passed explicitly (collected as `unittest.TestCase`) | ❌ no (name is `*_profiling.py`)      |
-| `benchmark.py`, `learned_bench.py`, `learned_vs_batched.py`, `low_precision_bench.py`                        | ✅ runs the benchmark                                  | ⚠️ `0 items collected` (no `test_*`; pytest skips it)                               | ❌ no                                 |
+| Group                                                                                                                                                                                                                                                          | `.venv/bin/python <file>`                             | `.venv/bin/pytest <file>`                                                          | auto-collected by `pytest examples/` |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------ |
+| `float_test.py`, `ans_test.py`, `uint8_test.py`, `bytes_test.py`, `pipeline_test.py`, `lz4_test.py`, `auto_test.py`, `checkpoint_test.py`, `quickstart_test.py`, `learned_test.py`, `learned_usage_test.py`                                                    | ✅ standalone report (via `if __name__ == "__main__"`) | ✅ collects `def test_*()`                                                          | ✅ yes (matches `*_test.py`)          |
+| `float_test_profiling.py`                                                                                                                                                                                                                                      | ✅ runs `unittest.main()`                              | ⚠️ works only when the file is passed explicitly (collected as `unittest.TestCase`) | ❌ no (name is `*_profiling.py`)      |
+| `benchmark/benchmark.py`, `benchmark/learned_bench.py`, `benchmark/learned_vs_batched.py`, `benchmark/low_precision_bench.py`, `benchmark/transform_bench.py`, `benchmark/checkpoint_bench.py`, `benchmark/offload_bench.py`, `benchmark/distributed_bench.py` | ✅ runs the benchmark                                  | ⚠️ `0 items collected` (no `test_*`; pytest skips it)                               | ❌ no                                 |
 
-In short: the six `*_test.py` files are **dual-mode** (both runners work),
+In short: the eleven `*_test.py` files are **dual-mode** (both runners work),
 `float_test_profiling.py` is dual-mode **if you name the file** under pytest,
-and the four benchmark scripts are **python-only**.
+and the eight benchmark scripts are **python-only**. All benchmark/bench
+scripts, their gitignored `benchmark/fragments/*.md` outputs and the merged
+[`benchmark/BENCHMARKS.md`](benchmark/BENCHMARKS.md) live together in
+[`examples/benchmark/`](benchmark/); functional tests stay in `examples/`.
+Regenerate the merged view with `.venv/bin/python
+examples/benchmark/collect_reports.py` after any bench.
+
+### Quick start (the whole public surface)
+
+Everything works right after `import dietgpu` — `quickstart_test.py` pins this
+contract:
+
+```python
+import torch
+import dietgpu
+
+t = torch.randn(1 << 20, device="cuda", dtype=torch.bfloat16)
+blob = dietgpu.compress(t)  # one call, automatic policy
+t2 = dietgpu.decompress(blob)  # exact dtype/shape restore
+
+dietgpu.compress_to_bytes(False, [t, t])  # batch -> one self-describing container
+dietgpu.Pipeline().transform("delta", element_size=4).codec("ans_byte")
+dietgpu.checkpoint.save_state_dict(sd, "ckpt.dgc")
+dietgpu.lz4.compress(data)  # codec submodules: lz4 / learned / transform
+```
+
+```bash
+.venv/bin/pytest examples/quickstart_test.py
+.venv/bin/python examples/quickstart_test.py
+```
 
 ### Float Compression Test
 
@@ -139,7 +168,7 @@ The profiling tests include:
 
 ```bash
 # Run benchmark (standalone script, not pytest)
-.venv/bin/python examples/benchmark.py
+.venv/bin/python examples/benchmark/benchmark.py
 ```
 
 ### Low-Precision Benchmark
@@ -148,8 +177,8 @@ Reproducible FP8/FP4 ratio and throughput numbers for the byte path, plus the
 block-size sweep, MXFP8 two-member layout, and 2:4 structured sparsity:
 
 ```bash
-.venv/bin/python examples/low_precision_bench.py
-.venv/bin/python examples/low_precision_bench.py --sizes 16 256 --iters 20
+.venv/bin/python examples/benchmark/low_precision_bench.py
+.venv/bin/python examples/benchmark/low_precision_bench.py --sizes 16 256 --iters 20
 ```
 
 ### Learned / Context Compression
@@ -166,16 +195,20 @@ models. Start with the usage guide, which shows how to build those models:
 .venv/bin/pytest examples/learned_test.py -v -s
 
 # throughput / real-archive-ratio benchmark
-.venv/bin/python examples/learned_bench.py
-.venv/bin/python examples/learned_bench.py --interleaves 32 --reuse-buffers
+.venv/bin/python examples/benchmark/learned_bench.py
+.venv/bin/python examples/benchmark/learned_bench.py --interleaves 32 --reuse-buffers
 
 # batched-vs-learned decision figure (writes images/dietgpu_learned_vs_batched.png)
-.venv/bin/python examples/learned_vs_batched.py
-.venv/bin/python examples/learned_vs_batched.py --quick
+.venv/bin/python examples/benchmark/learned_vs_batched.py
+.venv/bin/python examples/benchmark/learned_vs_batched.py --quick
 ```
 
 ## Available Examples
 
+- **quickstart_test.py** - Dual-mode UX contract tests: the one-call
+  `dietgpu.compress` / `dietgpu.decompress` policy API across dtypes and
+  policies, the batch bytes containers, Pipeline, sparsity presets, codec
+  submodules and checkpoint storage — all reachable right after `import dietgpu`
 - **float_test.py** - Dual-mode (`pytest` + standalone) checks for float16,
   bfloat16, and float32 compression (functional tests)
 - **ans_test.py** - Dual-mode (`pytest` + standalone) checks for byte-level ANS
@@ -186,6 +219,34 @@ models. Start with the usage guide, which shows how to build those models:
   distribution, checksum behavior, shape handling, float8 payloads and edge cases
 - **bytes_test.py** - Pytest tests and a standalone report for the
   `compress_to_bytes` / `decompress_from_bytes` serialization helpers
+- **pipeline_test.py** - Pytest tests and a standalone report for the
+  Pipeline runtime: transform chains (shuffle/delta/xor/rle/bitpack/2:4/
+  zero-block), terminal codecs, DGPC v3 containers, XOR reference contract,
+  validation errors, legacy container compatibility
+- **lz4_test.py** - Pytest tests and a standalone report for the LZ4 codec:
+  round trips, CPU liblz4 interoperability in both directions (skips without
+  the `lz4` package), corrupt-stream handling, Pipeline transform chains
+- **auto_test.py** - Pytest tests and a standalone report for the automatic
+  compression policies (fast/balanced/ratio), including the quantitative
+  no-inflation gates on dense data
+- **checkpoint_test.py** - Pytest tests and a standalone report for checkpoint
+  integration: state-dict/module round trips, incremental XOR checkpoints,
+  torch.save / safetensors-style hooks, corruption handling
+- **benchmark/transform_bench.py** - Python-only benchmark: the Phase 1/2 measurement
+  gates (shuffle matrix, XOR on real training checkpoint pairs, delta +
+  bitpacking, LZ4 vs byte ANS / CPU liblz4); writes
+  `benchmark/fragments/transform.md`
+- **benchmark/checkpoint_bench.py** - Python-only benchmark: checkpoint storage and
+  save/restore time (torch.save vs dietgpu full vs incremental); writes
+  `benchmark/fragments/checkpoint.md` (~1M-param default); `--hidden/--layers`
+  scale the trained model up (`--hidden 9216 --layers 8` ≈ 0.51B params,
+  output in `benchmark/fragments/checkpoint_large.md` via `--report`), and
+  `--state-dict` measures a saved production snapshot
+- **benchmark/offload_bench.py** - Python-only benchmark: effective PCIe offload
+  bandwidth, raw vs compressed; writes `benchmark/fragments/offload.md`
+- **benchmark/distributed_bench.py** - Python-only benchmark: 2-rank gloo gradient
+  exchange, baseline all_reduce vs compressed send/recv; writes
+  `benchmark/fragments/distributed.md`
 - **learned_test.py** - Pytest tests and a standalone report for the learned /
   context compression mode (`dietgpu.learned`): rANS and tANS round-trips,
   CompressAI-style `TorchANSInterface`, inverse-CDF lookup, in-stream sentinel
@@ -204,13 +265,13 @@ models. Start with the usage guide, which shows how to build those models:
   a mismatched model makes the archive larger than the input. Includes the
   `discretized_gaussian_pmf` helper and the numerical traps (clamp in log space
   before `exp`; floor counts so no symbol quantizes to zero slots)
-- **learned_vs_batched.py** - Generates the **batched-vs-learned decision figure**
+- **benchmark/learned_vs_batched.py** - Generates the **batched-vs-learned decision figure**
   (`images/dietgpu_learned_vs_batched.png`, 2x2): archive ratio per data scenario,
   per-call latency vs payload size, learned ratio vs model cross-entropy (with and
   without a count floor, showing the bypass expansion cliff), and ratio vs number
   of contexts. All ratios are real serialized archives and every round trip is
   asserted lossless; prints the underlying tables. `--quick` for a fast pass
-- **learned_bench.py** - Standalone throughput / ratio benchmark for the learned
+- **benchmark/learned_bench.py** - Standalone throughput / ratio benchmark for the learned
   mode (rANS vs tANS across batch size, distribution count and precision).
   Reports the real serialized archive ratio separately from pure payload
   entropy efficiency; `--bypass` enables in-stream bypass, `--interleaves G`
@@ -219,8 +280,8 @@ models. Start with the usage guide, which shows how to build those models:
   - Multi-size serial/batch compression tests (128MB - 2048MB)
   - Pipeline compression mode tests
   - Coverage for bfloat16, float16, float32 with/without temp memory
-- **benchmark.py** - Standalone benchmarking script for performance evaluation (run directly with Python)
-- **low_precision_bench.py** - Standalone FP8/FP4 byte-path benchmark: ratio and
+- **benchmark/benchmark.py** - Standalone benchmarking script for performance evaluation (run directly with Python)
+- **benchmark/low_precision_bench.py** - Standalone FP8/FP4 byte-path benchmark: ratio and
   throughput vs data form, block-size sweep, MXFP8 two-member layout, and 2:4
   structured sparsity (run directly with Python)
 

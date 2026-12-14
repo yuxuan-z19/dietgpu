@@ -13,7 +13,8 @@
 # for the caller-supplied override, so project()'s pre-population under CMP0104
 # NEW cannot silently hijack the detection logic.
 cmake_minimum_required(VERSION 3.22 FATAL_ERROR)
-project(dietgpu LANGUAGES CUDA CXX VERSION 1.0)
+# C is enabled for the plain-C consumer test of the public C API (CApiTest.c).
+project(dietgpu LANGUAGES CUDA CXX C VERSION 1.0)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
@@ -311,6 +312,8 @@ add_subdirectory(dietgpu/utils)
 add_subdirectory(dietgpu/ans)
 add_subdirectory(dietgpu/float)
 add_subdirectory(dietgpu/learned)
+add_subdirectory(dietgpu/transform)
+add_subdirectory(dietgpu/lz4)
 
 # Installation rules.
 # SKBUILD is set by scikit-build-core. In that case the layout has to mirror
@@ -330,15 +333,30 @@ if(SKBUILD)
         LIBRARY DESTINATION dietgpu
         COMPONENT python
     )
-    install(TARGETS gpu_float_compress gpu_ans gpu_learned dietgpu_utils ng-log
+    install(TARGETS gpu_float_compress gpu_ans gpu_learned gpu_transform gpu_lz4 dietgpu_utils ng-log
         LIBRARY DESTINATION dietgpu/lib
+        COMPONENT python
+    )
+    # C ABI library + public C header ship inside the package so wheel users
+    # can link C consumers against dietgpu without a separate install.
+    install(TARGETS dietgpu_c
+        LIBRARY DESTINATION dietgpu/lib
+        COMPONENT python
+    )
+    install(DIRECTORY dietgpu/include/dietgpu
+        DESTINATION dietgpu/include
         COMPONENT python
     )
 else()
     # Regular cmake build (for development)
-    install(TARGETS dietgpu gpu_float_compress gpu_ans gpu_learned dietgpu_utils ng-log
+    install(TARGETS dietgpu gpu_float_compress gpu_ans gpu_learned gpu_transform gpu_lz4 dietgpu_utils ng-log
         LIBRARY DESTINATION lib
         ARCHIVE DESTINATION lib
         RUNTIME DESTINATION bin
     )
+    install(TARGETS dietgpu_c
+        LIBRARY DESTINATION lib
+        ARCHIVE DESTINATION lib
+    )
+    install(DIRECTORY dietgpu/include/dietgpu DESTINATION include)
 endif()

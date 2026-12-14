@@ -12,7 +12,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "dietgpu"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source GPU compression for PyTorch. ANS entropy coding for fp16/bf16/fp32 on CUDA-compatible devices. Free alternative to proprietary nvCOMP."
 readme = "README.md"
 license = { text = "MIT" }

@@ -586,13 +586,12 @@ __launch_bounds__(Threads, kCoopMinBlocksPerSM) void floatCompressCooperative(
     // input, so when one is wanted it has to be complete before phase 1 reads
     // it. That costs a barrier ahead of everything else, which is why the
     // checksum option is what makes this path three barriers instead of two.
-    // Same argument order as checksumBatch uses on the multi-launch path, so
-    // the two paths agree on the value even though that value only covers
-    // getBatchSize() bytes.
+    // Same argument order as checksumBatch uses on the multi-launch path;
+    // both cover ALL input bytes (words * wordSize), so the two paths agree.
     if (useChecksum) {
         checksumSingle<Threads>((const uint8_t*)inProvider.getBatchStart(batch),
-                                uncompressedWords, checksum + batch,
-                                scratch.stats.reduce);
+                                uncompressedWords * sizeof(typename FTI::WordT),
+                                checksum + batch, scratch.stats.reduce);
 
         grid.sync();
     }
@@ -831,7 +830,10 @@ void floatCompressDevice(StackDeviceMemory& res,
     assert(!config.ansConfig.useChecksum);
 
     if (config.useChecksum) {
-        checksumBatch(numInBatch, inProvider, checksum_dev.data(), stream);
+        // The float providers report word counts; the checksum covers bytes.
+        ByteChecksumProvider<InProvider> byteProvider{
+            inProvider, floatWordSize(config.floatType)};
+        checksumBatch(numInBatch, byteProvider, checksum_dev.data(), stream);
     }
 
     // Staging for the extracted exponent stream, allocated only for the float

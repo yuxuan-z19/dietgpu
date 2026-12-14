@@ -177,6 +177,34 @@ def test_split_decompress():
                 assert torch.equal(t, decomp_t)
 
 
+def test_float_checksum_covers_all_bytes():
+    """Regression: the float checksum must cover ALL input bytes, not just
+    the first numel bytes (word count vs byte count bug). A single-bit flip
+    in the raw mantissa region must be detected."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(3)
+    for dt in (torch.float16, torch.bfloat16, torch.float32):
+        t = torch.randn(10000, dtype=dt, device=dev)
+        comp = dietgpu.compress_data_simple(True, [t], True)[0]
+        a = bytearray(comp.cpu().numpy().tobytes())
+        # Single flip in the raw remainder region, beyond the first numel
+        # bytes (the region the old word-count checksum never covered). The
+        # raw region starts right after the 16-byte float header.
+        es = t.element_size()
+        raw_len = t.numel() * (es - 1)
+        pos = 16 + max(t.numel() - 10, raw_len // 2)
+        a[pos] ^= 0x40
+        bad = torch.frombuffer(bytes(a), dtype=torch.uint8).to(dev)
+        try:
+            dietgpu.decompress_data_simple(True, [bad], True)
+            raise AssertionError(f"{dt}: corrupt raw region not detected")
+        except RuntimeError:
+            pass
+        # pristine still round-trips
+        out = dietgpu.decompress_data_simple(True, [comp], True)[0]
+        assert torch.equal(out, t)
+
+
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("DietGPU requires a CUDA device")
@@ -191,6 +219,7 @@ def main():
         test_empty,
         test_split_compress,
         test_split_decompress,
+        test_float_checksum_covers_all_bytes,
     ]:
         test()
 

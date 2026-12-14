@@ -216,8 +216,10 @@ FloatDecompressStatus floatDecompressDevice(
         auto sizes_dev = res.alloc<uint32_t>(stream, numInBatch);
         auto archiveChecksum_dev = res.alloc<uint32_t>(stream, numInBatch);
 
-        // Checksum the output data
-        checksumBatch(numInBatch, outProvider, checksum_dev.data(), stream);
+        // Checksum the output data (byte coverage; providers report words)
+        ByteChecksumProvider<OutProvider> byteProvider{
+            outProvider, floatWordSize(config.floatType)};
+        checksumBatch(numInBatch, byteProvider, checksum_dev.data(), stream);
 
         // Get prior checksum from the float headers
         floatGetCompressedInfo(inProvider, numInBatch, sizes_dev.data(),

@@ -232,8 +232,7 @@ void learnedTansDecode(const uint8_t* words_dev, const uint32_t* numBits_dev,
                        const LearnedCodecConfig& config, uint32_t streamBits,
                        const uint32_t* dtable_dev, const int32_t* indexes_dev,
                        const int32_t* offsets_dev, LearnedSymbolT* outSyms_dev,
-                       cudaStream_t stream) {
-    (void)numDist;
+                       cudaStream_t stream, uint32_t* errorCount_dev) {
     validateTansConfig(config, numSymbols, rowStride);
     if (streamBits != 8 && streamBits != 16) {
         throw std::runtime_error(
@@ -248,7 +247,7 @@ void learnedTansDecode(const uint8_t* words_dev, const uint32_t* numBits_dev,
         words_dev, numBits_dev, rowStride, numRows, numSymbols,
         config.maxAlphabet, config.probBits, streamBits, dtable_dev,
         indexes_dev, offsets_dev, config.useBypass, config.bypassPrecision, G,
-        outSyms_dev);
+        outSyms_dev, numDist, errorCount_dev);
     CUDA_TEST_ERROR();
 }
 

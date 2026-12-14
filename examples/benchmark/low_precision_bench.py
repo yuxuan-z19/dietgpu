@@ -19,8 +19,8 @@ plus the two layout choices that buy ratio for free or cheap:
 
 Run::
 
-    .venv/bin/python examples/low_precision_bench.py
-    .venv/bin/python examples/low_precision_bench.py --sizes 16 256 --iters 20
+    .venv/bin/python examples/benchmark/low_precision_bench.py
+    .venv/bin/python examples/benchmark/low_precision_bench.py --sizes 16 256 --iters 20
 
 Sizes are in MiB of *element count* (1 byte per element for the fp8 payloads).
 Always passes temp_mem to both compress and decompress: without it the codec

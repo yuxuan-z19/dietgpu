@@ -20,8 +20,8 @@ Two size columns are reported, deliberately separate:
 
 Run::
 
-    .venv/bin/python examples/learned_bench.py
-    .venv/bin/python examples/learned_bench.py --rows 4096 --iters 20
+    .venv/bin/python examples/benchmark/learned_bench.py
+    .venv/bin/python examples/benchmark/learned_bench.py --rows 4096 --iters 20
 """
 
 import argparse

@@ -150,12 +150,17 @@ void learnedTansEncode(const LearnedSymbolT* syms_dev,
                        uint8_t* words_dev, uint32_t* numBits_dev,
                        uint32_t rowStride, cudaStream_t stream);
 
+// Decode a tANS bitstream. The kernels clamp every stream-derived index, so a
+// corrupt stream produces bounded garbage rather than an illegal memory
+// access. When `errorCount_dev` is non-null it must point to a zeroed device
+// uint32; the kernel atomically adds one per corrupt row, letting the caller
+// detect corruption after synchronizing (the Python `validate=True` path).
 void learnedTansDecode(const uint8_t* words_dev, const uint32_t* numBits_dev,
                        uint32_t rowStride, uint32_t numRows,
                        uint32_t numSymbols, uint32_t numDist,
                        const LearnedCodecConfig& config, uint32_t streamBits,
                        const uint32_t* dtable_dev, const int32_t* indexes_dev,
                        const int32_t* offsets_dev, LearnedSymbolT* outSyms_dev,
-                       cudaStream_t stream);
+                       cudaStream_t stream, uint32_t* errorCount_dev = nullptr);
 
 }  // namespace dietgpu

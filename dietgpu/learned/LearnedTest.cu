@@ -469,6 +469,167 @@ TEST(LearnedTest, TansInterleaved) {
     }
 }
 
+// Corrupt-stream hardening: every stream-derived index is clamped, so a
+// corrupt stream must decode to bounded garbage and report through the error
+// counter -- never an illegal memory access (which would poison the CUDA
+// context for every test that follows). Structural corruptions must be
+// detected; random payload flips may or may not be structurally visible (tANS
+// has no checksum), but must always complete cleanly.
+TEST(LearnedTest, TansCorruptStream) {
+    const uint32_t probBits = 10, alphabet = 64, numDist = 4;
+    const uint32_t numRows = 16, numSymbols = 256;
+    const uint32_t N = 1u << probBits;
+    const size_t nFreq = size_t(numDist) * alphabet;
+    const size_t nSym = size_t(numRows) * numSymbols;
+
+    std::mt19937 rng(9001);
+    std::vector<uint32_t> freqs(nFreq);
+    for (auto& f : freqs) {
+        f = 1 + rng() % 1000;
+    }
+    std::vector<int32_t> syms(nSym), indexes(nSym);
+    for (size_t i = 0; i < nSym; ++i) {
+        syms[i] = int32_t(rng() % alphabet);
+        indexes[i] = int32_t(rng() % numDist);
+    }
+
+    for (uint32_t G : {1u, 8u}) {
+        const uint32_t rowStride =
+            learnedTansRowStrideBytes(numSymbols, probBits, false, 32, G);
+        LearnedCodecConfig config(probBits, alphabet, false, 32);
+        config.numInterleaves = G;
+        cudaStream_t stream = 0;
+
+        uint32_t *freqs_dev, *stateTable_dev, *dtable_dev, *pdf_dev,
+            *numBits_dev, *error_dev;
+        uint8_t* words_dev;
+        int32_t *symbolTT_dev, *syms_dev, *indexes_dev, *out_dev, *offsets_dev;
+        CUDA_VERIFY(cudaMalloc(&freqs_dev, nFreq * sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMalloc(&offsets_dev, numDist * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMemset(offsets_dev, 0, numDist * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMalloc(&stateTable_dev,
+                               size_t(numDist) * N * sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMalloc(
+            &symbolTT_dev, size_t(numDist) * alphabet * 2 * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMalloc(&dtable_dev,
+                               size_t(numDist) * N * 3 * sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMalloc(&pdf_dev,
+                               size_t(numDist) * alphabet * sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMalloc(&syms_dev, nSym * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMalloc(&indexes_dev, nSym * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMalloc(&out_dev, nSym * sizeof(int32_t)));
+        CUDA_VERIFY(cudaMalloc(&words_dev, size_t(numRows) * rowStride));
+        CUDA_VERIFY(
+            cudaMalloc(&numBits_dev, size_t(numRows) * G * sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMalloc(&error_dev, sizeof(uint32_t)));
+        CUDA_VERIFY(cudaMemcpy(freqs_dev, freqs.data(),
+                               nFreq * sizeof(uint32_t),
+                               cudaMemcpyHostToDevice));
+        CUDA_VERIFY(cudaMemcpy(syms_dev, syms.data(), nSym * sizeof(int32_t),
+                               cudaMemcpyHostToDevice));
+        CUDA_VERIFY(cudaMemcpy(indexes_dev, indexes.data(),
+                               nSym * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        learnedBuildTansTables(freqs_dev, numDist, alphabet, probBits, false,
+                               stateTable_dev, symbolTT_dev, dtable_dev,
+                               pdf_dev, stream);
+        learnedTansEncode(syms_dev, indexes_dev, offsets_dev, numRows,
+                          numSymbols, numDist, config, stateTable_dev,
+                          symbolTT_dev, pdf_dev, words_dev, numBits_dev,
+                          rowStride, stream);
+        CUDA_VERIFY(cudaStreamSynchronize(stream));
+
+        // Save the pristine stream so each corruption starts from valid bytes.
+        std::vector<uint8_t> wordsHost(size_t(numRows) * rowStride);
+        std::vector<uint32_t> bitsHost(size_t(numRows) * G);
+        CUDA_VERIFY(cudaMemcpy(wordsHost.data(), words_dev, wordsHost.size(),
+                               cudaMemcpyDeviceToHost));
+        CUDA_VERIFY(cudaMemcpy(bitsHost.data(), numBits_dev,
+                               bitsHost.size() * sizeof(uint32_t),
+                               cudaMemcpyDeviceToHost));
+
+        auto restore = [&]() {
+            CUDA_VERIFY(cudaMemcpy(words_dev, wordsHost.data(),
+                                   wordsHost.size(), cudaMemcpyHostToDevice));
+            CUDA_VERIFY(cudaMemcpy(numBits_dev, bitsHost.data(),
+                                   bitsHost.size() * sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice));
+        };
+        // Decode with the error counter; returns the count, and proves the
+        // context is still alive afterwards.
+        auto decodeCount = [&]() {
+            CUDA_VERIFY(cudaMemset(error_dev, 0, sizeof(uint32_t)));
+            learnedTansDecode(words_dev, numBits_dev, rowStride, numRows,
+                              numSymbols, numDist, config, 16, dtable_dev,
+                              indexes_dev, offsets_dev, out_dev, stream,
+                              error_dev);
+            CUDA_VERIFY(cudaStreamSynchronize(stream));
+            uint32_t n = 0;
+            CUDA_VERIFY(cudaMemcpy(&n, error_dev, sizeof(uint32_t),
+                                   cudaMemcpyDeviceToHost));
+            return n;
+        };
+
+        // Valid stream: zero false positives, exact round trip.
+        EXPECT_EQ(decodeCount(), 0u) << "G=" << G;
+        std::vector<int32_t> out(nSym);
+        CUDA_VERIFY(cudaMemcpy(out.data(), out_dev, nSym * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < nSym; ++i) {
+            ASSERT_EQ(out[i], syms[i]) << "G=" << G << " at " << i;
+        }
+
+        // Length corruptions must be detected, not crash.
+        for (uint32_t bad :
+             {0u, probBits - 1, rowStride * 8 + 1, 0xffffffffu}) {
+            restore();
+            CUDA_VERIFY(cudaMemcpy(numBits_dev, &bad, sizeof(uint32_t),
+                                   cudaMemcpyHostToDevice));
+            EXPECT_GT(decodeCount(), 0u) << "G=" << G << " bad bits " << bad;
+        }
+
+        // Out-of-range distribution index (side information) is clamped and
+        // flagged.
+        restore();
+        int32_t badIdx = int32_t(numDist + 5);
+        CUDA_VERIFY(cudaMemcpy(indexes_dev, &badIdx, sizeof(int32_t),
+                               cudaMemcpyHostToDevice));
+        EXPECT_GT(decodeCount(), 0u) << "G=" << G << " bad index";
+        CUDA_VERIFY(cudaMemcpy(indexes_dev, indexes.data(),
+                               nSym * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        // Random payload flips: must always complete cleanly (detection is
+        // best-effort without a checksum).
+        for (int trial = 0; trial < 8; ++trial) {
+            restore();
+            auto corrupt = wordsHost;
+            for (int f = 0; f < 16; ++f) {
+                corrupt[rng() % corrupt.size()] ^= uint8_t(1 + rng() % 255);
+            }
+            CUDA_VERIFY(cudaMemcpy(words_dev, corrupt.data(), corrupt.size(),
+                                   cudaMemcpyHostToDevice));
+            decodeCount();  // no assertion on the count; no crash is the gate
+        }
+
+        // The device must still be fully functional afterwards.
+        restore();
+        EXPECT_EQ(decodeCount(), 0u) << "G=" << G << " recovery";
+
+        cudaFree(freqs_dev);
+        cudaFree(stateTable_dev);
+        cudaFree(symbolTT_dev);
+        cudaFree(dtable_dev);
+        cudaFree(pdf_dev);
+        cudaFree(syms_dev);
+        cudaFree(indexes_dev);
+        cudaFree(out_dev);
+        cudaFree(offsets_dev);
+        cudaFree(words_dev);
+        cudaFree(numBits_dev);
+        cudaFree(error_dev);
+    }
+}
+
 }  // namespace
 
 }  // namespace dietgpu

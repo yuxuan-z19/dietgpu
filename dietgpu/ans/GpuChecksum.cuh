@@ -104,6 +104,23 @@ __device__ void checksumSingle(const uint8_t* __restrict__ in, uint32_t size,
     checksumSingle<Threads>(in, size, out, smem);
 }
 
+// Adapter exposing a float-word provider as a byte provider: checksumBatch
+// treats getBatchSize() as a BYTE count, while the float providers report
+// word counts. Without this the float checksum only covered the first
+// `numel` bytes of a `numel * wordSize` tensor.
+template <typename Provider>
+struct ByteChecksumProvider {
+    Provider provider;
+    uint32_t wordSize;
+
+    __device__ auto getBatchStart(uint32_t batch) {
+        return provider.getBatchStart(batch);
+    }
+    __device__ uint32_t getBatchSize(uint32_t batch) {
+        return provider.getBatchSize(batch) * wordSize;
+    }
+};
+
 template <typename InProvider, int Threads>
 __global__ void checksumBatch(InProvider in, uint32_t* out) {
     auto batch = blockIdx.y;

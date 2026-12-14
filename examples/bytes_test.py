@@ -20,6 +20,7 @@ or standalone::
     .venv/bin/python examples/bytes_test.py
 """
 
+import struct
 import tempfile
 from pathlib import Path
 
@@ -143,6 +144,74 @@ def test_bytes_rejects_corrupt_container():
         pass
 
 
+def test_bytes_container_v2_metadata():
+    """The v2 container records codec id, uncompressed size and checksum flag
+    per member (dietgpu._core.container); the reader cross-checks the decoded
+    size."""
+    dev = torch.device("cuda:0")
+    ts = [
+        torch.randint(0, 65, [10000], dtype=torch.uint8, device=dev),
+        torch.randn(2048, dtype=torch.float32, device=dev),
+        torch.empty([0], dtype=torch.uint8, device=dev),
+    ]
+    for checksum in (False, True):
+        data = dietgpu.compress_to_bytes(False, ts, checksum=checksum)
+        magic, version, _flags, n = struct.unpack_from("<4sBBI", data)
+        assert magic == b"DGPC" and version == 2 and n == len(ts)
+        pos = struct.calcsize("<4sBBI")
+        for t in ts:
+            name_len, ndim, arch_len, codec, chain_len, unc_bytes, options = (
+                struct.unpack_from("<HIQBBQI", data, pos)
+            )
+            assert codec == 0  # ans_byte
+            assert chain_len == 0  # Phase 0: no transform chains yet
+            assert unc_bytes == t.numel() * t.element_size()
+            assert bool(options & 1) == checksum
+            pos += struct.calcsize("<HIQBBQI") + name_len + 8 * ndim + arch_len
+        assert pos == len(data)
+        outs = dietgpu.decompress_from_bytes(data, checksum=checksum)
+        for a, b in zip(ts, outs, strict=True):
+            assert bytes_equal(a, b)
+
+
+def test_bytes_container_v1_compat():
+    """Containers written by the pre-v2 writer (no per-member codec/size
+    fields) must remain readable."""
+    dev = torch.device("cuda:0")
+    ts = [
+        torch.randint(0, 65, [777], dtype=torch.uint8, device=dev),
+        torch.randint(0, 16, [5000], dtype=torch.uint8, device=dev),
+    ]
+    archs = dietgpu.compress_data_simple(False, ts)
+    out = bytearray(struct.pack("<4sBBI", b"DGPC", 1, 0, len(ts)))
+    for t, arch in zip(ts, archs, strict=True):
+        name = b"uint8"
+        arch_bytes = arch.cpu().numpy().tobytes()
+        out += struct.pack("<HIQ", len(name), 1, len(arch_bytes))
+        out += name
+        out += struct.pack("<1q", t.numel())
+        out += arch_bytes
+    outs = dietgpu.decompress_from_bytes(bytes(out))
+    for a, b in zip(ts, outs, strict=True):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        assert bytes_equal(a, b)
+
+
+def test_bytes_checksum_flag_guard():
+    """Asking for checksum verification on a container compressed without
+    checksums is a clear error, not a silent mismatch."""
+    dev = torch.device("cuda:0")
+    t = torch.randint(0, 65, [10000], dtype=torch.uint8, device=dev)
+    data = dietgpu.compress_to_bytes(False, [t], checksum=False)
+    try:
+        dietgpu.decompress_from_bytes(data, checksum=True)
+        raise AssertionError("checksum=True accepted on a checksum-free container")
+    except ValueError:
+        pass
+    (out,) = dietgpu.decompress_from_bytes(data, checksum=False)
+    assert bytes_equal(t, out)
+
+
 def main():
     if not torch.cuda.is_available():
         raise RuntimeError("DietGPU requires a CUDA device")
@@ -158,6 +227,9 @@ def main():
         test_bytes_device_arg,
         test_bytes_file_roundtrip,
         test_bytes_rejects_corrupt_container,
+        test_bytes_container_v2_metadata,
+        test_bytes_container_v1_compat,
+        test_bytes_checksum_flag_guard,
     ]:
         test()
         print(f"  {test.__name__} passed")

@@ -22,6 +22,19 @@ constexpr uint32_t kFloatMagic = 0xf00f;
 // current DietGPU version number
 constexpr uint32_t kFloatVersion = 0x0001;
 
+// Runtime word size of a float type (for byte-count conversions).
+inline uint32_t floatWordSize(FloatType ft) {
+    switch (ft) {
+        case FloatType::kFloat16:
+        case FloatType::kBFloat16:
+            return 2;
+        case FloatType::kFloat32:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 // Header on our compressed floating point data
 struct __align__(16) GpuFloatHeader {
     __host__ __device__ void setMagicAndVersion() {
@@ -67,25 +80,15 @@ struct __align__(16) GpuFloatHeader {
 
 static_assert(sizeof(GpuFloatHeader) == 16, "");
 
-struct __align__(16) uint32x4 {
-    uint32_t x[4];
-};
+struct __align__(16) uint32x4 { uint32_t x[4]; };
 
-struct __align__(16) uint16x8 {
-    uint16_t x[8];
-};
+struct __align__(16) uint16x8 { uint16_t x[8]; };
 
-struct __align__(8) uint16x4 {
-    uint16_t x[4];
-};
+struct __align__(8) uint16x4 { uint16_t x[4]; };
 
-struct __align__(8) uint8x8 {
-    uint8_t x[8];
-};
+struct __align__(8) uint8x8 { uint8_t x[8]; };
 
-struct __align__(4) uint8x4 {
-    uint8_t x[4];
-};
+struct __align__(4) uint8x4 { uint8_t x[4]; };
 
 // Convert FloatType to word size/type
 template <FloatType FT>

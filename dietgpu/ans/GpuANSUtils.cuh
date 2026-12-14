@@ -19,17 +19,11 @@ using ANSStateT = uint32_t;
 using ANSEncodedT = uint16_t;
 using ANSDecodedT = uint8_t;
 
-struct __align__(16) ANSDecodedTx16 {
-    ANSDecodedT x[16];
-};
+struct __align__(16) ANSDecodedTx16 { ANSDecodedT x[16]; };
 
-struct __align__(8) ANSDecodedTx8 {
-    ANSDecodedT x[8];
-};
+struct __align__(8) ANSDecodedTx8 { ANSDecodedT x[8]; };
 
-struct __align__(4) ANSDecodedTx4 {
-    ANSDecodedT x[4];
-};
+struct __align__(4) ANSDecodedTx4 { ANSDecodedT x[4]; };
 
 constexpr uint32_t kNumSymbols = 1 << (sizeof(ANSDecodedT) * 8);
 static_assert(kNumSymbols > 1, "");
@@ -96,8 +90,8 @@ struct ANSWarpState {
 };
 
 struct __align__(32) ANSCoalescedHeader {
-    static __host__ __device__ uint32_t
-    getCompressedOverhead(uint32_t numBlocks) {
+    static __host__ __device__ uint32_t getCompressedOverhead(
+        uint32_t numBlocks) {
         constexpr int kAlignment = kBlockAlignment / sizeof(uint2) == 0
                                        ? 1
                                        : kBlockAlignment / sizeof(uint2);

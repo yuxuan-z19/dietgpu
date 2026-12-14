@@ -19,8 +19,8 @@ a sync around each call, i.e. what a caller actually experiences.
 
 Run::
 
-    .venv/bin/python examples/learned_vs_batched.py
-    .venv/bin/python examples/learned_vs_batched.py --quick
+    .venv/bin/python examples/benchmark/learned_vs_batched.py
+    .venv/bin/python examples/benchmark/learned_vs_batched.py --quick
 """
 
 import argparse
@@ -38,8 +38,11 @@ import dietgpu
 from dietgpu import learned
 
 DEV = "cuda:0"
+# Script lives in examples/benchmark/; the figure goes to the repo-root images/.
 OUT = (
-    Path(__file__).resolve().parent.parent / "images" / "dietgpu_learned_vs_batched.png"
+    Path(__file__).resolve().parent.parent.parent
+    / "images"
+    / "dietgpu_learned_vs_batched.png"
 )
 
 # Figure style mirrors test.py: LaTeX / Times, 8 pt body, 600 dpi, muted palette.
