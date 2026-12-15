@@ -48,6 +48,7 @@ The whole functional suite at once — `[tool.pytest.ini_options]` sets
 | `float_test.py`, `ans_test.py`, `uint8_test.py`, `bytes_test.py`, `pipeline_test.py`, `lz4_test.py`, `auto_test.py`, `checkpoint_test.py`, `quickstart_test.py`, `learned_test.py`, `learned_usage_test.py`                                                    | ✅ standalone report (via `if __name__ == "__main__"`) | ✅ collects `def test_*()`                                                          | ✅ yes (matches `*_test.py`)          |
 | `float_test_profiling.py`                                                                                                                                                                                                                                      | ✅ runs `unittest.main()`                              | ⚠️ works only when the file is passed explicitly (collected as `unittest.TestCase`) | ❌ no (name is `*_profiling.py`)      |
 | `benchmark/benchmark.py`, `benchmark/learned_bench.py`, `benchmark/learned_vs_batched.py`, `benchmark/low_precision_bench.py`, `benchmark/transform_bench.py`, `benchmark/checkpoint_bench.py`, `benchmark/offload_bench.py`, `benchmark/distributed_bench.py` | ✅ runs the benchmark                                  | ⚠️ `0 items collected` (no `test_*`; pytest skips it)                               | ❌ no                                 |
+| `model_comp/compress_model.py`, `model_comp/verify_model.py` (+ shared `model_contract.py`)                                                                                                                                                                    | ✅ packs / verifies a model directory                  | ⚠️ `0 items collected` (no `test_*`; pytest skips it)                               | ❌ no                                 |
 
 In short: the eleven `*_test.py` files are **dual-mode** (both runners work),
 `float_test_profiling.py` is dual-mode **if you name the file** under pytest,
@@ -203,6 +204,28 @@ models. Start with the usage guide, which shows how to build those models:
 .venv/bin/python examples/benchmark/learned_vs_batched.py --quick
 ```
 
+## Model Directory rANS Archive (cross-device check)
+
+`model_comp/` packs a whole model directory through the byte rANS path into
+`assets/…` as DGPC v2 containers plus a sha256 manifest, so an archive written
+on one CUDA configuration can be decoded and hash-checked on a second one:
+
+```bash
+.venv/bin/python examples/model_comp/compress_model.py --src MODEL_DIR --out ASSETS_DIR
+.venv/bin/python examples/model_comp/verify_model.py --assets ASSETS_DIR
+```
+
+Instead of `--src`, `compress_model.py` accepts `--model org/name --platform
+modelscope|huggingface` and resolves the model's local cache directory (its
+`MODELSCOPE_CACHE` / `HF_HUB_CACHE` / `HF_HOME` env vars first). With
+`--restore-out`, `verify_model.py` then hashes the restored files against that same
+cache as an end-to-end check.
+
+`model_contract.py` in the same folder holds the manifest schema and the helpers
+both CLIs use, so the packer cannot write a field the verifier would misread.
+See [`model_comp/README.md`](model_comp/README.md) for the workload, the measured
+numbers, the failure-attribution table and the tuning knobs.
+
 ## Available Examples
 
 - **quickstart_test.py** - Dual-mode UX contract tests: the one-call
@@ -265,6 +288,22 @@ models. Start with the usage guide, which shows how to build those models:
   a mismatched model makes the archive larger than the input. Includes the
   `discretized_gaussian_pmf` helper and the numerical traps (clamp in log space
   before `exp`; floor counts so no symbol quantizes to zero slots)
+- **model_comp/model_contract.py** - Shared library for the two scripts below: the
+  `manifest.json` schema as dataclasses (`Manifest` / `Codec` / `FileEntry` /
+  `Part`), size and sha256 helpers, scratch sizing, the environment probe with
+  its drift comparison, and the `--model` / `--platform` / `--revision` lookup that
+  maps an `org/name` id onto a modelscope or huggingface cache directory
+- **model_comp/compress_model.py** - Python-only: pack a model directory into
+  `assets/…` DGPC v2 containers (byte rANS, one ANS table per `--chunk-size`
+  member, `--block-size` honoured via `compress_data_simple` + `container.write_v2`,
+  undersized files copied raw) plus a sha256 manifest, then decode-everything as
+  a self check on the packing machine; the source is `--src`, else the local cache
+  of `--model`, else the built-in default
+- **model_comp/verify_model.py** - Python-only: the other half of a cross-device
+  test — re-read the containers from disk, decode with the local build, compare
+  every file against the manifest hashes; `--archives-only` checks transfer
+  integrity without a GPU, `--restore-out` emits a usable model directory and,
+  when the platform cache is present, gets hashed against it as an end-to-end check
 - **benchmark/learned_vs_batched.py** - Generates the **batched-vs-learned decision figure**
   (`images/dietgpu_learned_vs_batched.png`, 2x2): archive ratio per data scenario,
   per-call latency vs payload size, learned ratio vs model cross-entropy (with and
